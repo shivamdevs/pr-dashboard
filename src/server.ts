@@ -1,0 +1,229 @@
+// The dashboard's server: the page, plus a small JSON API over the gh accounts.
+// It listens on 127.0.0.1 only and answers only requests addressed to localhost,
+// so another site open in the browser can't read pull requests through it.
+import index from "./web/index.html";
+import { GitHubError, listAccounts, rest, restAll, type Account } from "./github";
+import { pullRequests, type PrResult, type PrState, type Who } from "./prs";
+import { stateFile, track, tracked, untrack } from "./store";
+
+const PORT = Number(Bun.env.PORT ?? 4280);
+
+// ------------------------------------------------------------------ cache --
+
+const cache = new Map<string, { at: number; value: unknown }>();
+const inflight = new Map<string, Promise<unknown>>();
+
+// One load per key at a time: a second caller waits for the first one's answer.
+function reload<T>(key: string, load: () => Promise<T>): Promise<T> {
+  let p = inflight.get(key) as Promise<T> | undefined;
+  if (!p) {
+    p = load()
+      .then((value) => {
+        cache.set(key, { at: Date.now(), value });
+        return value;
+      })
+      .finally(() => inflight.delete(key));
+    inflight.set(key, p);
+  }
+  return p;
+}
+
+// Fresh within `ttlMs`. With `staleOk`, an older value is answered at once and reloaded
+// behind it (the answer carries its own time, so the page knows to ask again).
+async function cached<T>(key: string, ttlMs: number, fresh: boolean, load: () => Promise<T>, staleOk = false): Promise<T> {
+  const hit = cache.get(key);
+  if (!fresh && hit && Date.now() - hit.at < ttlMs) return hit.value as T;
+  if (!fresh && hit && staleOk) {
+    reload(key, load).catch((e) => console.error(`refresh ${key}:`, (e as Error).message));
+    return hit.value as T;
+  }
+  return reload(key, load);
+}
+
+const forgetPrs = () => {
+  for (const key of cache.keys()) if (key.startsWith("prs:")) cache.delete(key);
+  for (const key of inflight.keys()) if (key.startsWith("prs:")) inflight.delete(key);
+};
+
+const accounts = (fresh = false) => cached<Account[]>("accounts", 5 * 60_000, fresh, listAccounts);
+
+async function loadPrs(state: PrState, who: Who, fresh = false) {
+  return cached<PrResult & { fetchedAt: string }>(
+    `prs:${state}:${who}`,
+    20_000,
+    fresh,
+    async () => {
+      const list = await tracked();
+      const logins = (await accounts()).filter((a) => a.ok).map((a) => a.login);
+      return { ...(await pullRequests(list, state, who, logins)), fetchedAt: new Date().toISOString() };
+    },
+    true,
+  );
+}
+
+// ----------------------------------------------------------------- guards --
+
+const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(:\d+)?$/i;
+
+class BadRequest extends Error {}
+
+function json(value: unknown, status = 200) {
+  return Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+type Handler = (req: Request, url: URL) => Promise<Response>;
+
+// Local requests only; a change must come from this page (same origin, JSON body).
+function api(handler: Handler) {
+  return async (req: Request) => {
+    const host = req.headers.get("host") ?? "";
+    if (!LOCAL.test(host)) return json({ error: "not a local request" }, 403);
+    if (req.method !== "GET") {
+      const origin = req.headers.get("origin");
+      if (origin !== `http://${host}`) return json({ error: "cross-origin change refused" }, 403);
+      if (!req.headers.get("content-type")?.startsWith("application/json")) return json({ error: "send JSON" }, 415);
+    }
+    try {
+      return await handler(req, new URL(req.url));
+    } catch (e) {
+      if (e instanceof BadRequest) return json({ error: e.message }, 400);
+      if (e instanceof GitHubError) return json({ error: e.message }, e.status);
+      console.error(e);
+      return json({ error: (e as Error).message ?? "unexpected error" }, 500);
+    }
+  };
+}
+
+async function signedIn(login: string | null): Promise<string> {
+  if (!login) throw new BadRequest("say which account");
+  const list = await accounts();
+  if (!list.some((a) => a.login === login)) throw new BadRequest(`${login} isn't signed in to gh`);
+  return login;
+}
+
+const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const OWNER = /^[A-Za-z0-9-]+$/;
+
+type RawRepo = { full_name: string; private: boolean; archived: boolean; fork: boolean; pushed_at: string; description: string | null };
+const repoOf = (r: RawRepo) => ({
+  name: r.full_name,
+  private: r.private,
+  archived: r.archived,
+  fork: r.fork,
+  pushedAt: r.pushed_at,
+  description: r.description,
+});
+
+// ----------------------------------------------------------------- routes --
+
+const server = Bun.serve({
+  port: PORT,
+  hostname: "127.0.0.1",
+  // Bun closes a request after 10 idle seconds by default; a big org's repo list
+  // or a first PR search can take longer.
+  idleTimeout: 120,
+  development: Bun.env.NODE_ENV !== "production",
+  routes: {
+    "/": index,
+
+    // For `prm status`: answers without touching gh or GitHub.
+    "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid })) },
+
+    "/api/accounts": {
+      GET: api(async (_req, url) => json({ accounts: await accounts(url.searchParams.has("fresh")) })),
+    },
+
+    // Where repositories can come from for one account: itself, its orgs, and repos shared with it.
+    "/api/owners": {
+      GET: api(async (_req, url) => {
+        const login = await signedIn(url.searchParams.get("account"));
+        const owners = await cached(`owners:${login}`, 10 * 60_000, url.searchParams.has("fresh"), async () => {
+          const [user, orgs] = await Promise.all([
+            rest<{ login: string; avatar_url: string }>(login, "/user"),
+            restAll<{ login: string; avatar_url: string }>(login, "/user/orgs?per_page=100"),
+          ]);
+          return [
+            { login: user.login, kind: "user", avatar: user.avatar_url },
+            ...orgs
+              .map((o) => ({ login: o.login, kind: "org", avatar: o.avatar_url }))
+              .sort((a, b) => a.login.localeCompare(b.login, undefined, { sensitivity: "base" })),
+            { login: "", kind: "shared", avatar: null },
+          ];
+        });
+        return json({ owners });
+      }),
+    },
+
+    "/api/repos": {
+      GET: api(async (_req, url) => {
+        const login = await signedIn(url.searchParams.get("account"));
+        const kind = url.searchParams.get("kind");
+        const owner = url.searchParams.get("owner") ?? "";
+        let path: string;
+        if (kind === "user") path = "/user/repos?affiliation=owner&sort=pushed&per_page=100";
+        else if (kind === "shared") path = "/user/repos?affiliation=collaborator&sort=pushed&per_page=100";
+        else if (kind === "org" && OWNER.test(owner)) path = `/orgs/${owner}/repos?type=all&sort=pushed&per_page=100`;
+        else throw new BadRequest("say which owner");
+        const repos = await cached(`repos:${login}:${kind}:${owner}`, 10 * 60_000, url.searchParams.has("fresh"), async () =>
+          (await restAll<RawRepo>(login, path)).map(repoOf),
+        );
+        return json({ repos });
+      }),
+    },
+
+    // One repository by name, to check the account can read it before tracking it.
+    "/api/repo": {
+      GET: api(async (_req, url) => {
+        const login = await signedIn(url.searchParams.get("account"));
+        const name = url.searchParams.get("name")?.trim().replace(/^https:\/\/github\.com\//, "").replace(/\/+$/, "") ?? "";
+        if (!REPO.test(name)) throw new BadRequest("write it as owner/name");
+        return json({ repo: repoOf(await rest<RawRepo>(login, `/repos/${name}`)) });
+      }),
+    },
+
+    "/api/tracked": {
+      GET: api(async () => json({ tracked: await tracked(), file: stateFile })),
+      POST: api(async (req) => {
+        const body = (await req.json()) as { repos?: { repo: string; account: string }[] };
+        const repos = body.repos ?? [];
+        if (!repos.length) throw new BadRequest("no repositories given");
+        for (const r of repos) {
+          if (!REPO.test(r.repo ?? "")) throw new BadRequest(`not a repository: ${r.repo}`);
+          await signedIn(r.account);
+        }
+        forgetPrs();
+        return json({ tracked: await track(repos) });
+      }),
+      DELETE: api(async (req) => {
+        const { repo } = (await req.json()) as { repo?: string };
+        if (!REPO.test(repo ?? "")) throw new BadRequest("say which repository");
+        forgetPrs();
+        return json({ tracked: await untrack(repo!) });
+      }),
+    },
+
+    "/api/prs": {
+      GET: api(async (_req, url) => {
+        const state = (url.searchParams.get("state") ?? "open") as PrState;
+        const who = (url.searchParams.get("who") ?? "mine") as Who;
+        if (!["open", "merged", "closed"].includes(state)) throw new BadRequest("state is open, merged or closed");
+        if (!["mine", "all"].includes(who)) throw new BadRequest("who is mine or all");
+        const fresh = url.searchParams.has("fresh");
+        const list = await tracked();
+        const logins = (await accounts()).filter((a) => a.ok).map((a) => a.login);
+        const result = await loadPrs(state, who, fresh);
+        return json({ ...result, tracked: list, me: logins });
+      }),
+    },
+
+    "/api/*": api(async () => json({ error: "no such endpoint" }, 404)),
+  },
+  fetch() {
+    return new Response("Not found", { status: 404 });
+  },
+});
+
+console.log(`pr-dashboard on ${server.url} (tracked repos in ${stateFile})`);
+
+// Warm the views the page opens with, so the first visit doesn't wait on GitHub.
+for (const who of ["mine", "all"] as const) loadPrs("open", who).catch((e) => console.error(`warm-up: ${(e as Error).message}`));

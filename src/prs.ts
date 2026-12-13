@@ -1,0 +1,225 @@
+// Pull requests for the tracked repositories, read through GitHub's search so
+// one query covers many repositories, then reduced to what the page shows.
+import { graphql } from "./github";
+import type { Tracked } from "./store";
+
+export type PrState = "open" | "merged" | "closed";
+export type Who = "mine" | "all";
+type Check = { name: string; status: "pass" | "fail" | "pending" | "cancelled" | "skip" | "neutral"; url: string | null; at: string | null };
+
+export type PullRequest = {
+  id: string;
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  state: PrState;
+  draft: boolean;
+  author: { login: string; avatar: string | null };
+  createdAt: string;
+  updatedAt: string;
+  mergedAt: string | null;
+  closedAt: string | null;
+  base: string;
+  head: string;
+  /** The repository the head branch lives in: another one for a PR from a fork. */
+  headRepo: string | null;
+  additions: number;
+  deletions: number;
+  files: number;
+  labels: { name: string; color: string }[];
+  review: {
+    decision: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
+    reviews: { login: string; avatar: string | null; state: string; at: string | null }[];
+    requested: { name: string; avatar: string | null; team: boolean }[];
+  };
+  ci: {
+    state: "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED" | null;
+    total: number;
+    /** Older runs of a check on the same commit (re-runs, cancelled duplicates), left out of `checks`. */
+    superseded: number;
+    counts: Record<Check["status"], number>;
+    checks: Check[];
+  };
+  comments: number;
+  threads: { total: number; unresolved: number };
+  merge: { mergeable: string; status: string; autoMerge: boolean };
+  /** When the latest commit was made. */
+  pushedAt: string | null;
+};
+
+const QUERY = `
+query($q: String!, $first: Int!, $after: String) {
+  search(query: $q, type: ISSUE, first: $first, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number title url isDraft state createdAt updatedAt mergedAt closedAt
+      author { login avatarUrl }
+      repository { nameWithOwner }
+      baseRefName headRefName headRepository { nameWithOwner } additions deletions changedFiles
+      mergeable mergeStateStatus reviewDecision totalCommentsCount
+      autoMergeRequest { enabledAt }
+      labels(first: 10) { nodes { name color } }
+      reviewRequests(first: 20) { nodes { requestedReviewer { __typename
+        ... on User { login avatarUrl } ... on Team { name } ... on Bot { login avatarUrl } ... on Mannequin { login avatarUrl } } } }
+      latestOpinionatedReviews(first: 20) { nodes { author { login avatarUrl } state submittedAt } }
+      reviewThreads(first: 100) { totalCount nodes { isResolved } }
+      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state contexts(first: 100) { totalCount nodes { __typename
+        ... on CheckRun { name status conclusion detailsUrl startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
+        ... on StatusContext { context state targetUrl createdAt } } } } } } }
+    } }
+  }
+}`;
+
+const STATE_QUALIFIER: Record<PrState, string> = {
+  open: "is:open",
+  merged: "is:merged",
+  closed: "is:closed is:unmerged",
+};
+// Open pull requests are listed in full; merged and closed ones, the latest only.
+const LIMIT: Record<PrState, number> = { open: 300, merged: 50, closed: 50 };
+const PAGE = 50;
+const REPOS_PER_QUERY = 12;
+
+const FAIL = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+
+function checkOf(n: any): Check {
+  if (n.__typename === "StatusContext") {
+    const status = n.state === "SUCCESS" ? "pass" : FAIL.has(n.state) ? "fail" : "pending";
+    return { name: n.context, status, url: n.targetUrl, at: n.createdAt ?? null };
+  }
+  const workflow = n.checkSuite?.workflowRun?.workflow?.name;
+  const name = workflow ? `${workflow} / ${n.name}` : n.name;
+  let status: Check["status"] = "pending";
+  if (n.status === "COMPLETED") {
+    if (n.conclusion === "SUCCESS") status = "pass";
+    else if (FAIL.has(n.conclusion)) status = "fail";
+    else if (n.conclusion === "CANCELLED") status = "cancelled";
+    else if (n.conclusion === "SKIPPED") status = "skip";
+    else status = "neutral";
+  }
+  return { name, status, url: n.detailsUrl, at: n.startedAt ?? n.completedAt ?? null };
+}
+
+// A commit can carry several runs of the same check: a re-run after a failure, or a run
+// cancelled when a newer one started. Only the latest run of each name says where it stands.
+function latestRuns(all: Check[]): Check[] {
+  const latest = new Map<string, Check>();
+  for (const c of all) {
+    const had = latest.get(c.name);
+    // Newest start wins; without times, the more serious status does.
+    if (!had || (c.at ?? "") > (had.at ?? "") || (!c.at && !had.at && ORDER[c.status] < ORDER[had.status])) latest.set(c.name, c);
+  }
+  return [...latest.values()];
+}
+
+// The PR's CI from the latest runs: GitHub's own rollup also counts the superseded ones.
+function ciState(checks: Check[], rollup: string | null): PullRequest["ci"]["state"] {
+  if (!checks.length) return (rollup as PullRequest["ci"]["state"]) ?? null;
+  if (checks.some((c) => c.status === "fail")) return "FAILURE";
+  if (checks.some((c) => c.status === "pending")) return "PENDING";
+  return "SUCCESS";
+}
+
+const ORDER: Record<Check["status"], number> = { fail: 0, pending: 1, cancelled: 2, pass: 3, neutral: 4, skip: 5 };
+
+function normalize(n: any): PullRequest {
+  const commit = n.commits?.nodes?.[0]?.commit;
+  const rollup = commit?.statusCheckRollup;
+  const runs: Check[] = (rollup?.contexts?.nodes ?? []).map(checkOf);
+  const checks = latestRuns(runs);
+  checks.sort((a, b) => ORDER[a.status] - ORDER[b.status] || a.name.localeCompare(b.name));
+  const counts = { pass: 0, fail: 0, pending: 0, cancelled: 0, skip: 0, neutral: 0 };
+  for (const c of checks) counts[c.status]++;
+  const threads = n.reviewThreads?.nodes ?? [];
+  return {
+    id: n.url,
+    repo: n.repository.nameWithOwner,
+    number: n.number,
+    title: n.title,
+    url: n.url,
+    state: n.state === "MERGED" ? "merged" : n.state === "CLOSED" ? "closed" : "open",
+    draft: n.isDraft,
+    author: { login: n.author?.login ?? "ghost", avatar: n.author?.avatarUrl ?? null },
+    createdAt: n.createdAt,
+    updatedAt: n.updatedAt,
+    mergedAt: n.mergedAt,
+    closedAt: n.closedAt,
+    base: n.baseRefName,
+    head: n.headRefName,
+    headRepo: n.headRepository?.nameWithOwner ?? null,
+    additions: n.additions,
+    deletions: n.deletions,
+    files: n.changedFiles,
+    labels: n.labels?.nodes ?? [],
+    review: {
+      decision: n.reviewDecision ?? null,
+      reviews: (n.latestOpinionatedReviews?.nodes ?? []).map((r: any) => ({
+        login: r.author?.login ?? "ghost",
+        avatar: r.author?.avatarUrl ?? null,
+        state: r.state,
+        at: r.submittedAt,
+      })),
+      requested: (n.reviewRequests?.nodes ?? [])
+        .map((r: any) => r.requestedReviewer)
+        .filter(Boolean)
+        .map((r: any) =>
+          r.__typename === "Team"
+            ? { name: r.name, avatar: null, team: true }
+            : { name: r.login, avatar: r.avatarUrl ?? null, team: false },
+        ),
+    },
+    ci: {
+      state: ciState(checks, rollup?.state ?? null),
+      total: (rollup?.contexts?.totalCount ?? 0) - (runs.length - checks.length),
+      superseded: runs.length - checks.length,
+      counts,
+      checks,
+    },
+    comments: n.totalCommentsCount ?? 0,
+    threads: {
+      total: n.reviewThreads?.totalCount ?? 0,
+      unresolved: threads.filter((t: any) => !t.isResolved).length,
+    },
+    merge: { mergeable: n.mergeable, status: n.mergeStateStatus, autoMerge: !!n.autoMergeRequest },
+    pushedAt: commit?.committedDate ?? null,
+  };
+}
+
+async function search(account: string, q: string, limit: number): Promise<PullRequest[]> {
+  const out: PullRequest[] = [];
+  let after: string | null = null;
+  do {
+    type Page = { search: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: any[] } };
+    const page: Page = await graphql<Page>(account, QUERY, { q, first: PAGE, after });
+    out.push(...page.search.nodes.filter((n) => n?.number).map(normalize));
+    after = page.search.pageInfo.hasNextPage ? page.search.pageInfo.endCursor : null;
+  } while (after && out.length < limit);
+  return out.slice(0, limit);
+}
+
+export type PrResult = { prs: PullRequest[]; errors: { account: string; repos: string[]; message: string }[] };
+
+export async function pullRequests(tracked: Tracked[], state: PrState, who: Who, authors: string[]): Promise<PrResult> {
+  const byAccount = Map.groupBy(tracked, (t) => t.account);
+  const jobs: Promise<PullRequest[] | { error: PrResult["errors"][number] }>[] = [];
+  const authorQ = who === "mine" ? authors.map((a) => `author:${a}`).join(" ") : "";
+  for (const [account, list] of byAccount) {
+    for (let i = 0; i < list.length; i += REPOS_PER_QUERY) {
+      const repos = list.slice(i, i + REPOS_PER_QUERY).map((t) => t.repo);
+      const q = ["is:pr", STATE_QUALIFIER[state], authorQ, ...repos.map((r) => `repo:${r}`), "sort:updated-desc"]
+        .filter(Boolean)
+        .join(" ");
+      jobs.push(
+        search(account, q, LIMIT[state]).catch((e: Error) => ({ error: { account, repos, message: e.message } })),
+      );
+    }
+  }
+  const prs = new Map<string, PullRequest>();
+  const errors: PrResult["errors"] = [];
+  for (const r of await Promise.all(jobs)) {
+    if ("error" in r) errors.push(r.error);
+    else for (const pr of r) prs.set(pr.id, pr);
+  }
+  return { prs: [...prs.values()], errors };
+}

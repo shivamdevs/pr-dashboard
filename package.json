@@ -1,0 +1,10 @@
+{
+  "name": "pr-dashboard",
+  "private": true,
+  "type": "module",
+  "description": "Track your GitHub pull requests across both gh accounts",
+  "scripts": {
+    "dev": "bun --hot src/server.ts",
+    "start": "NODE_ENV=production bun src/server.ts"
+  }
+}
