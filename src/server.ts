@@ -4,7 +4,7 @@
 import index from "./web/index.html";
 import { GitHubError, listAccounts, rest, restAll, type Account } from "./github";
 import { pullRequests, type PrResult, type PrState, type Who } from "./prs";
-import { stateFile, track, tracked, untrack } from "./store";
+import { hostsFile, stateFile, track, tracked, untrack } from "./store";
 
 const PORT = Number(Bun.env.PORT ?? 4280);
 
@@ -65,6 +65,18 @@ async function loadPrs(state: PrState, who: Who, fresh = false) {
 
 const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(:\d+)?$/i;
 
+// Names listed in the hosts file count as local too. Only listed names: an
+// attacker's page that rebinds its own name to 127.0.0.1 still gets refused.
+let extra = { at: 0, names: new Set<string>() };
+async function isLocalHost(host: string): Promise<boolean> {
+  if (LOCAL.test(host)) return true;
+  if (Date.now() - extra.at > 2000) {
+    const text = await Bun.file(hostsFile).text().catch(() => "");
+    extra = { at: Date.now(), names: new Set(text.split(/\s+/).filter(Boolean).map((h) => h.toLowerCase())) };
+  }
+  return extra.names.has(host.toLowerCase().replace(/:\d+$/, ""));
+}
+
 class BadRequest extends Error {}
 
 function json(value: unknown, status = 200) {
@@ -77,10 +89,10 @@ type Handler = (req: Request, url: URL) => Promise<Response>;
 function api(handler: Handler) {
   return async (req: Request) => {
     const host = req.headers.get("host") ?? "";
-    if (!LOCAL.test(host)) return json({ error: "not a local request" }, 403);
+    if (!(await isLocalHost(host))) return json({ error: "not a local request" }, 403);
     if (req.method !== "GET") {
       const origin = req.headers.get("origin");
-      if (origin !== `http://${host}`) return json({ error: "cross-origin change refused" }, 403);
+      if (origin !== `http://${host}` && origin !== `https://${host}`) return json({ error: "cross-origin change refused" }, 403);
       if (!req.headers.get("content-type")?.startsWith("application/json")) return json({ error: "send JSON" }, 415);
     }
     try {

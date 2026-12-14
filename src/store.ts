@@ -11,6 +11,10 @@ type State = { version: 1; tracked: Tracked[] };
 const dir = Bun.env.PRDASH_HOME ?? join(Bun.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "pr-dashboard");
 const file = join(dir, "state.json");
 
+// Extra hostnames this dashboard answers to (for example pr.git through
+// `alm proxy`), one per line in hosts next to state.json. `prm up` writes it.
+export const hostsFile = join(dir, "hosts");
+
 let state: State | null = null;
 
 async function load(): Promise<State> {
