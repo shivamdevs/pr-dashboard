@@ -4,6 +4,7 @@
 // so another site open in the browser can't read pull requests through it.
 import index from "./web/index.html";
 import { accountSource, GitHubError, listAccounts, rest, restAll, type Account } from "./github";
+import { mcpHandler } from "./mcp";
 import { byRefs, pullRequests, REF, type PrResult, type PrState, type Who } from "./prs";
 import { createGroup, deleteGroup, groups, hostsFile, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
 
@@ -69,6 +70,20 @@ async function loadPrs(state: PrState, who: Who, fresh = false) {
     },
     true,
   );
+}
+
+// Pull requests by reference, read with the repository's own account first, then the others.
+async function prsByRefs(refs: string[], fresh = false) {
+  const list = await tracked();
+  const logins = (await accounts()).filter((a) => a.ok);
+  const active = logins.filter((a) => a.active).map((a) => a.login);
+  const others = logins.filter((a) => !a.active).map((a) => a.login);
+  const accountsFor = (repo: string) => {
+    const own = list.find((t) => t.repo.toLowerCase() === repo.toLowerCase())?.account;
+    return [...new Set([...(own ? [own] : []), ...active, ...others])];
+  };
+  const key = `refs:${[...refs].map((r) => r.toLowerCase()).sort().join(",")}`;
+  return cached(key, 20_000, fresh, async () => ({ ...(await byRefs(refs, accountsFor)), fetchedAt: new Date().toISOString() }), true);
 }
 
 // ----------------------------------------------------------------- guards --
@@ -149,6 +164,18 @@ const repoOf = (r: RawRepo) => ({
   pushedAt: r.pushed_at,
   description: r.description,
 });
+
+// /mcp for agents (Claude and others). Local only, like the API. MCP clients send no
+// Origin; a browser always does, so another site's page is refused, and must send JSON.
+const mcp = mcpHandler({ version: VERSION, prs: (state, who) => loadPrs(state, who), byRefs: (refs) => prsByRefs(refs) });
+async function mcpRoute(req: Request) {
+  const host = req.headers.get("host") ?? "";
+  if (!(await isLocalHost(host))) return json({ error: "not a local request" }, 403);
+  const origin = req.headers.get("origin");
+  if (origin && origin !== `http://${host}` && origin !== `https://${host}`) return json({ error: "cross-origin request refused" }, 403);
+  if (req.method === "POST" && !req.headers.get("content-type")?.startsWith("application/json")) return json({ error: "send JSON" }, 415);
+  return mcp(req);
+}
 
 // ----------------------------------------------------------------- routes --
 
@@ -264,18 +291,7 @@ const server = Bun.serve({
         if (refs.length > 300) throw new BadRequest("at most 300 references");
         const bad = refs.find((r) => !REF.test(r));
         if (bad) throw new BadRequest(`not a pull request reference: ${bad}`);
-        const fresh = url.searchParams.has("fresh");
-        const list = await tracked();
-        const logins = (await accounts()).filter((a) => a.ok);
-        const active = logins.filter((a) => a.active).map((a) => a.login);
-        const others = logins.filter((a) => !a.active).map((a) => a.login);
-        const accountsFor = (repo: string) => {
-          const own = list.find((t) => t.repo.toLowerCase() === repo.toLowerCase())?.account;
-          return [...new Set([...(own ? [own] : []), ...active, ...others])];
-        };
-        const key = `refs:${[...refs].sort().join(",")}`;
-        const result = await cached(key, 20_000, fresh, async () => ({ ...(await byRefs(refs, accountsFor)), fetchedAt: new Date().toISOString() }), true);
-        return json(result);
+        return json(await prsByRefs(refs, url.searchParams.has("fresh")));
       }),
     },
 
@@ -310,6 +326,8 @@ const server = Bun.serve({
         return json({ groups: await groups() });
       }),
     },
+
+    "/mcp": mcpRoute,
 
     "/api/*": api(async () => json({ error: "no such endpoint" }, 404)),
   },
