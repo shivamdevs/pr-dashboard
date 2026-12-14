@@ -139,6 +139,50 @@ Each view has its own address, so a reload or a shared link opens the same thing
 - Keys: `/` searches, `r` refreshes, `g` then `o`, `p`, `g` or `r` opens the overview, pull requests, groups or
   repositories. The page refreshes itself every two minutes while it's open.
 
+## Use it from Claude and other agents (MCP)
+
+The dashboard is an [MCP](https://modelcontextprotocol.io) server, so Claude (or any MCP client) can read your
+pull requests and keep your groups up to date: "group the notification PRs across rekori and opencontroller",
+"what's left in the Core group?", "archive the groups that shipped".
+
+| Tool | What it does |
+| --- | --- |
+| `list_groups` | groups with status, progress and what each open PR needs next (`include_archived`) |
+| `get_group` | one group in full: each PR's state, review, CI and next step |
+| `create_group` | a new group, optionally with PRs |
+| `add_to_group`, `remove_from_group` | change a group's PRs (`owner/repo#123` or PR URLs, any state) |
+| `update_group` | rename, describe, archive or bring back |
+| `delete_group` | delete for good (returns what it deleted; archiving is usually better) |
+| `list_pull_requests` | PRs in the tracked repos: state, mine or all, repository, search, `ungrouped`, drafts, bots |
+| `suggest_groups` | open PRs across repositories that share a branch name or ticket key |
+| `list_repositories` | the tracked repositories and the account each is read as |
+
+Groups are named by id or by name. Changes show on the page at its next refresh (or press `r`).
+
+**Claude Code**, and other clients that speak Streamable HTTP, connect to the running dashboard:
+
+```bash
+claude mcp add --transport http --scope user pr-dashboard http://localhost:4280/mcp
+```
+
+**Claude Desktop**, and other clients that start a command, use the stdio bridge in `src/mcp-stdio.ts`. It
+passes messages to the running dashboard (`PRDASH_URL`, default `http://127.0.0.1:4280`). In
+`claude_desktop_config.json`, with the full path to bun (`which bun`) and to your clone:
+
+```json
+{
+  "mcpServers": {
+    "pr-dashboard": { "command": "/opt/homebrew/bin/bun", "args": ["/path/to/pr-dashboard/src/mcp-stdio.ts"] }
+  }
+}
+```
+
+With Docker, the bridge is in the image: `"command": "docker", "args": ["exec", "-i", "pr-dashboard", "bun",
+"src/mcp-stdio.ts"]`.
+
+`/mcp` answers only local requests, like the rest of the dashboard: another site open in the browser can't call
+it. Anything that can reach it can change your groups, but nothing it offers changes a pull request or GitHub.
+
 ## How it works
 
 - `src/github.ts` finds the accounts' tokens (given tokens, gh, `GH_TOKEN` or git's credential helper) and calls
@@ -156,4 +200,7 @@ Each view has its own address, so a reload or a shared link opens the same thing
   moves it).
 - `src/web/` is the page: plain TypeScript and CSS, bundled by Bun, with no dependencies. `app.ts` is the shell
   and router; `pages/` holds one module per view; `data.ts` loads and caches; `filters.ts` reads and writes the
-  list's filters; `rows.ts` draws a pull request; `groupui.ts` has the group dialogs.
+  list's filters; `rows.ts` draws a pull request; `groupui.ts` has the group dialogs. `model.ts` (what each PR's
+  state means, group progress, suggestions) is shared with the server.
+- `src/mcp.ts` is the MCP server at `/mcp` (JSON-RPC over HTTP, plain JSON answers, no sessions);
+  `src/mcp-stdio.ts` bridges it to stdio.

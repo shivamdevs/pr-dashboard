@@ -1,6 +1,6 @@
 // What the server sends, and what each pull request's state means for the person
 // reading the page: review, CI, merge state and the next step.
-import { ago, plural, type Tone } from "./lib";
+import { ago, plural, type Tone } from "./format";
 
 export type Check = { name: string; status: "pass" | "fail" | "pending" | "cancelled" | "skip" | "neutral"; url: string | null; at: string | null };
 export type PR = {
