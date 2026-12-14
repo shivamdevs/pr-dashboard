@@ -3,7 +3,7 @@
 // and answers only requests addressed to localhost or a name in the hosts file,
 // so another site open in the browser can't read pull requests through it.
 import index from "./web/index.html";
-import { GitHubError, listAccounts, rest, restAll, tokenSource, type Account } from "./github";
+import { accountSource, GitHubError, listAccounts, rest, restAll, type Account } from "./github";
 import { byRefs, pullRequests, REF, type PrResult, type PrState, type Who } from "./prs";
 import { createGroup, deleteGroup, groups, hostsFile, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
 
@@ -168,7 +168,7 @@ const server = Bun.serve({
     "/repos": index,
 
     // For `prm status`: answers without touching gh or GitHub.
-    "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid, version: VERSION, accounts: await tokenSource().catch(() => "gh") })) },
+    "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid, version: VERSION, accounts: accountSource() })) },
 
     "/api/accounts": {
       GET: api(async (_req, url) => json({ accounts: await accounts(url.searchParams.has("fresh")) })),

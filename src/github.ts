@@ -1,35 +1,63 @@
-// Talks to GitHub as one or more accounts. Their tokens come from, in order:
-//   PRDASH_TOKENS        tokens separated by commas, spaces or new lines
-//   PRDASH_TOKENS_FILE   a file with one token per line (a Docker or Kubernetes secret)
-//   gh                   every account `gh auth status` lists, through `gh auth token`
-//   GH_TOKEN / GITHUB_TOKEN, when gh isn't installed
-// With tokens, the first one is the default account. Tokens stay in this process,
-// and never reach the browser or a log.
+// Talks to GitHub as one or more accounts, from the first of these that has any:
+//   PRDASH_TOKENS          tokens separated by commas, spaces or new lines
+//   PRDASH_TOKENS_FILE     a file with one token per line (a Docker or Kubernetes secret)
+//   gh                     every account `gh auth status` lists, through `gh auth token`
+//   GH_TOKEN, GITHUB_TOKEN
+//   git                    the github.com login git's credential helper has (osxkeychain,
+//                          Git Credential Manager, libsecret, a store file…), never prompting
+// With tokens, each one names its own account (GET /user) and the first is the default.
+// Tokens stay in this process, and never reach the browser or a log.
 import { $ } from "bun";
 
 const GH = Bun.which("gh");
+const GIT = Bun.which("git");
 const HOST = "github.com";
 const API = "https://api.github.com";
 
 export type Account = { login: string; active: boolean; scopes: string; ok: boolean };
-export type Source = "tokens" | "gh";
+export type Source = "tokens" | "gh" | "env" | "git" | "none";
 
-async function givenTokens(): Promise<string[]> {
-  let text = Bun.env.PRDASH_TOKENS ?? "";
-  if (Bun.env.PRDASH_TOKENS_FILE) {
-    // A missing file is skipped: the Docker image names one whether or not it's mounted.
-    text += "\n" + (await Bun.file(Bun.env.PRDASH_TOKENS_FILE).text().catch(() => ""));
+export class GitHubError extends Error {
+  constructor(message: string, readonly status = 502) {
+    super(message);
   }
-  if (!text.trim() && !GH) text = Bun.env.GH_TOKEN ?? Bun.env.GITHUB_TOKEN ?? "";
-  return [...new Set(text.split(/[\s,]+/).filter((t) => t && !t.startsWith("#")))];
 }
 
-export async function tokenSource(): Promise<Source> {
-  return (await givenTokens()).length ? "tokens" : "gh";
+const words = (text: string) => [...new Set(text.replace(/#.*$/gm, "").split(/[\s,]+/).filter(Boolean))];
+
+async function configuredTokens(): Promise<string[]> {
+  let text = Bun.env.PRDASH_TOKENS ?? "";
+  // A missing file is skipped: the Docker image names one whether or not it's mounted.
+  if (Bun.env.PRDASH_TOKENS_FILE) text += "\n" + (await Bun.file(Bun.env.PRDASH_TOKENS_FILE).text().catch(() => ""));
+  return words(text);
 }
 
-// Accounts from given tokens: each token says whose it is (GET /user).
-async function tokenAccounts(list: string[]): Promise<Account[]> {
+// What git's credential helper holds for github.com. Nothing may prompt: no terminal,
+// no askpass program, no Git Credential Manager window.
+async function gitToken(): Promise<string> {
+  if (!GIT) return "";
+  const proc = Bun.spawn([GIT, "-c", "core.askPass=", "-c", "credential.interactive=never", "credential", "fill"], {
+    stdin: new Blob([`protocol=https\nhost=${HOST}\n\n`]),
+    stdout: "pipe",
+    stderr: "ignore",
+    env: { ...Bun.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", GIT_ASKPASS: "", SSH_ASKPASS: "" },
+  });
+  const timer = setTimeout(() => proc.kill(), 5000);
+  const out = await new Response(proc.stdout).text();
+  clearTimeout(timer);
+  if ((await proc.exited) !== 0) return "";
+  return out.match(/^password=(.+)$/m)?.[1]?.trim() ?? "";
+}
+
+let source: Source = "none";
+// Where the accounts came from, as of the last listAccounts().
+export const accountSource = () => source;
+
+const tokens = new Map<string, string>();
+
+// Accounts from tokens: each token says whose it is.
+async function tokenAccounts(list: string[], from: Source): Promise<Account[]> {
+  source = from;
   return Promise.all(
     list.map(async (value, i) => {
       const res = await fetch(API + "/user", {
@@ -43,24 +71,14 @@ async function tokenAccounts(list: string[]): Promise<Account[]> {
   );
 }
 
-export class GitHubError extends Error {
-  constructor(message: string, readonly status = 502) {
-    super(message);
-  }
-}
-
-export async function listAccounts(): Promise<Account[]> {
-  const given = await givenTokens();
-  if (given.length) return tokenAccounts(given);
-  if (!GH) {
-    const file = Bun.env.PRDASH_TOKENS_FILE ? ` or put them in ${Bun.env.PRDASH_TOKENS_FILE}` : "";
-    throw new GitHubError(`No GitHub accounts: set PRDASH_TOKENS${file}, or install gh and run gh auth login (see the README)`, 500);
-  }
+async function ghAccounts(): Promise<Account[]> {
+  if (!GH) return [];
   // `gh auth status` exits 1 when any account has a problem, but still prints the JSON.
   const out = await $`${GH} auth status --hostname ${HOST} --json hosts`.quiet().nothrow();
   const text = out.stdout.toString().trim();
-  if (!text) throw new GitHubError(`gh auth status printed nothing: ${out.stderr.toString().trim()}`);
+  if (!text) return [];
   const hosts = JSON.parse(text).hosts?.[HOST] ?? [];
+  if (hosts.length) source = "gh";
   return hosts.map((h: any) => ({
     login: h.login,
     active: !!h.active,
@@ -69,23 +87,38 @@ export async function listAccounts(): Promise<Account[]> {
   }));
 }
 
-const tokens = new Map<string, string>();
+export async function listAccounts(): Promise<Account[]> {
+  const configured = await configuredTokens();
+  if (configured.length) return tokenAccounts(configured, "tokens");
+  const gh = await ghAccounts();
+  if (gh.length) return gh;
+  const env = words(Bun.env.GH_TOKEN ?? Bun.env.GITHUB_TOKEN ?? "");
+  if (env.length) return tokenAccounts(env, "env");
+  const git = await gitToken();
+  if (git) return tokenAccounts([git], "git");
+  source = "none";
+  const file = Bun.env.PRDASH_TOKENS_FILE ? ` (or put them in ${Bun.env.PRDASH_TOKENS_FILE})` : "";
+  throw new GitHubError(
+    `No GitHub accounts: sign in with gh (gh auth login) or git (a credential helper with a github.com login), or set PRDASH_TOKENS${file}. See the README.`,
+    500,
+  );
+}
 
 async function token(login: string): Promise<string> {
   const known = tokens.get(login);
   if (known) return known;
-  if (!GH || (await givenTokens()).length) {
-    // Given tokens: learn their logins again (a token may have been replaced).
-    await tokenAccounts(await givenTokens());
-    const found = tokens.get(login);
-    if (found) return found;
-    throw new GitHubError(`No token for ${login}: add one to PRDASH_TOKENS`, 401);
+  if (source === "gh" && GH) {
+    const out = await $`${GH} auth token --hostname ${HOST} --user ${login}`.quiet().nothrow();
+    const value = out.stdout.toString().trim();
+    if (out.exitCode !== 0 || !value) throw new GitHubError(`gh has no token for ${login}; run: gh auth login`, 401);
+    tokens.set(login, value);
+    return value;
   }
-  const out = await $`${GH} auth token --hostname ${HOST} --user ${login}`.quiet().nothrow();
-  const value = out.stdout.toString().trim();
-  if (out.exitCode !== 0 || !value) throw new GitHubError(`gh has no token for ${login}; run: gh auth login`, 401);
-  tokens.set(login, value);
-  return value;
+  // Tokens from elsewhere: look them up again (one may have been replaced).
+  await listAccounts();
+  const found = tokens.get(login);
+  if (found) return found;
+  throw new GitHubError(`No token for ${login} any more`, 401);
 }
 
 async function request(login: string, url: string, init: RequestInit = {}, retried = false): Promise<Response> {

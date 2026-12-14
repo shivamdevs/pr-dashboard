@@ -14,7 +14,8 @@ background service; it serves http://localhost:4280 in each case.
 
 ### From a clone
 
-Needs Bun 1.2 or newer, and [gh](https://cli.github.com) signed in (or tokens, see [Accounts](#accounts)).
+Needs Bun 1.2 or newer, and a GitHub login: [gh](https://cli.github.com), git's credential helper, or tokens
+(see [Accounts](#accounts)).
 
 ```bash
 git clone https://github.com/shivamdevs/pr-dashboard && cd pr-dashboard
@@ -67,16 +68,20 @@ the newest release.
 
 ### Accounts
 
-It reads GitHub as one or more accounts, from the first of these that has any:
+It talks to GitHub's REST and GraphQL APIs itself, so it needs only a token per account. It takes them from the
+first of these that has any:
 
 1. `PRDASH_TOKENS`: tokens separated by commas, spaces or new lines.
 2. `PRDASH_TOKENS_FILE`: a file with one token per line (`#` starts a comment). The image sets it to
    `/run/secrets/tokens`; a missing file is skipped.
 3. gh: every account `gh auth status` lists, with `gh auth token`.
-4. `GH_TOKEN` or `GITHUB_TOKEN`, when gh isn't installed.
+4. `GH_TOKEN` or `GITHUB_TOKEN`.
+5. git: the github.com login git's credential helper holds (osxkeychain, Git Credential Manager, libsecret, a
+   store file…). It's asked without prompting, so nothing pops up; one account.
 
 With tokens, each one names its own account, and the first is the default. A token needs `repo` and `read:org`
-(classic), or read access to pull requests, checks, contents and metadata (fine-grained).
+(classic), or read access to pull requests, checks, contents and metadata (fine-grained). gh is optional: it's
+just the easiest way to have several accounts.
 
 ### Settings
 
@@ -136,7 +141,8 @@ Each view has its own address, so a reload or a shared link opens the same thing
 
 ## How it works
 
-- `src/github.ts` reads the accounts from the given tokens, or from `gh auth status` and `gh auth token`. The
+- `src/github.ts` finds the accounts' tokens (given tokens, gh, `GH_TOKEN` or git's credential helper) and calls
+  GitHub's APIs with them. The
   tokens stay in the server process: they never reach the page or a log.
 - `src/prs.ts` asks GitHub's GraphQL search for the pull requests in the tracked repositories, up to 12
   repositories per query, and reduces each one to what the page shows. Groups' PRs are looked up by number
