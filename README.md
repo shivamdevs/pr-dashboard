@@ -8,8 +8,11 @@ repositories until it ships.
 
 ## Run it
 
-It runs in the background through the `prm` script in [`scripts/prm.sh`](scripts/prm.sh), which uses alm's
-`serve`. alm runs it through a symlink, so this file is the one to edit:
+`prm` runs the newest [release](https://github.com/shivamdevs/pr-dashboard/releases) in the background with
+alm's `serve`: alm clones this repo, checks out the release's tag, and keeps it running. Needs
+[alm](https://github.com/shivamdevs/alm), bun, gh and jq.
+
+The script is [`scripts/prm.sh`](scripts/prm.sh). alm runs it through a symlink, so this file is the one to edit:
 
 ```bash
 ln -s "$PWD/scripts/prm.sh" ~/.config/alm/scripts/prm.sh
@@ -18,15 +21,27 @@ ln -s "$PWD/scripts/prm.sh" ~/.config/alm/scripts/prm.sh
 Then:
 
 ```bash
-prm up        # start it → http://localhost:4280
+prm up        # start the newest release → http://localhost:4280 (and https://pr.git)
+prm update    # move to the newest release and restart
 prm open      # start it if needed and open it
 prm down      # stop it
-prm restart   # after changing the code
-prm status    # running? and what it tracks
+prm status    # running? which version, and what it tracks
+prm version
 prm logs -f
 ```
 
+Under the hood that's `alm serve start github.com/shivamdevs/pr-dashboard@release:latest --name prm --port 4280`,
+and `alm serve pull prm` to update. `PRM_SOURCE` runs something else: `PRM_SOURCE=. prm up` runs this checkout
+while you work on it (`prm restart` after changes), and `PRM_SOURCE=github.com/shivamdevs/pr-dashboard@v0.1.0`
+pins a release. Running `prm up` without it switches back to the newest release.
+
 Or by hand: `bun run dev` (live reload) or `bun run start`. `PORT` picks the port.
+
+### Releasing
+
+**Actions → Release → Run workflow**, then pick `patch`, `minor` or `major`; or push a `v*` tag. The workflow
+checks the server and the page build, tags the commit and publishes a GitHub release with generated notes.
+Then `prm update` picks it up. The sidebar shows the version that's running.
 
 ## Using it
 

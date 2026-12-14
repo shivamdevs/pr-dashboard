@@ -3,7 +3,7 @@
 // (update) whenever data or the URL changes.
 import { anyLoading, lastFetched, list, loadAccounts, loadGroups, onChange, refreshAll, store } from "./data";
 import { savedFilters, hiddenBy } from "./filters";
-import { actions, setHtml, ago, avatar, el, esc, icon, installTooltips, n, tip, when } from "./lib";
+import { actions, api, setHtml, ago, avatar, el, esc, icon, installTooltips, n, tip, when } from "./lib";
 import { needsYou } from "./model";
 import { groupPage, groupsPage } from "./pages/groups";
 import { overviewPage } from "./pages/overview";
@@ -155,3 +155,10 @@ list("open:mine"); // paint from the browser's snapshot before anything loads
 render();
 loadAccounts();
 loadGroups();
+api("/api/health")
+  .then((h) => {
+    const v = el("version");
+    v.textContent = h.version;
+    v.dataset.tip = /^v\d+\.\d+\.\d+$/.test(h.version) ? `Release ${h.version}: see all releases (prm update moves to the newest)` : `Running ${h.version}, not a release`;
+  })
+  .catch(() => {});

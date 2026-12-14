@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - name: Build the server and the page
+        run: |
+          bun build src/server.ts --target=bun --outdir "$RUNNER_TEMP/server" >/dev/null
+          bun build src/web/app.ts --outdir "$RUNNER_TEMP/web" >/dev/null

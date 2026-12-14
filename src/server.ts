@@ -8,6 +8,12 @@ import { createGroup, deleteGroup, groups, hostsFile, stateFile, track, tracked,
 
 const PORT = Number(Bun.env.PORT ?? 4280);
 
+// The release this is (prm runs a checkout of the newest release's tag), or the commit.
+const VERSION = await (async () => {
+  const out = await Bun.$`git -C ${import.meta.dir} describe --tags --always --dirty`.quiet().nothrow();
+  return out.exitCode === 0 ? out.stdout.toString().trim() : "unknown";
+})();
+
 // ------------------------------------------------------------------ cache --
 
 const cache = new Map<string, { at: number; value: unknown }>();
@@ -157,7 +163,7 @@ const server = Bun.serve({
     "/repos": index,
 
     // For `prm status`: answers without touching gh or GitHub.
-    "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid })) },
+    "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid, version: VERSION })) },
 
     "/api/accounts": {
       GET: api(async (_req, url) => json({ accounts: await accounts(url.searchParams.has("fresh")) })),
@@ -307,7 +313,7 @@ const server = Bun.serve({
   },
 });
 
-console.log(`pr-dashboard on ${server.url} (tracked repos in ${stateFile})`);
+console.log(`pr-dashboard ${VERSION} on ${server.url} (tracked repos in ${stateFile})`);
 
 // Warm the views the page opens with, so the first visit doesn't wait on GitHub.
 for (const who of ["mine", "all"] as const) loadPrs("open", who).catch((e) => console.error(`warm-up: ${(e as Error).message}`));
