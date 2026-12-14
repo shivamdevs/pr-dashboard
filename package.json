@@ -2,7 +2,7 @@
   "name": "pr-dashboard",
   "private": true,
   "type": "module",
-  "description": "Track your GitHub pull requests across both gh accounts",
+  "description": "A dashboard of your GitHub pull requests across accounts and repositories",
   "scripts": {
     "dev": "bun --hot src/server.ts",
     "start": "NODE_ENV=production bun src/server.ts"

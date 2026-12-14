@@ -1,15 +1,19 @@
-// The dashboard's server: the page, plus a small JSON API over the gh accounts.
-// It listens on 127.0.0.1 only and answers only requests addressed to localhost,
+// The dashboard's server: the page, plus a small JSON API over the GitHub accounts.
+// It listens on 127.0.0.1 (PRDASH_BIND changes that, e.g. 0.0.0.0 in a container)
+// and answers only requests addressed to localhost or a name in the hosts file,
 // so another site open in the browser can't read pull requests through it.
 import index from "./web/index.html";
-import { GitHubError, listAccounts, rest, restAll, type Account } from "./github";
+import { GitHubError, listAccounts, rest, restAll, tokenSource, type Account } from "./github";
 import { byRefs, pullRequests, REF, type PrResult, type PrState, type Who } from "./prs";
 import { createGroup, deleteGroup, groups, hostsFile, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
 
 const PORT = Number(Bun.env.PORT ?? 4280);
 
-// The release this is (prm runs a checkout of the newest release's tag), or the commit.
-const VERSION = await (async () => {
+const BIND = Bun.env.PRDASH_BIND ?? "127.0.0.1";
+
+// The release this is: set in the Docker image, else the checkout's tag or commit.
+const VERSION = Bun.env.PRDASH_VERSION || await (async () => {
+  if (!Bun.which("git")) return "unknown";
   const out = await Bun.$`git -C ${import.meta.dir} describe --tags --always --dirty`.quiet().nothrow();
   return out.exitCode === 0 ? out.stdout.toString().trim() : "unknown";
 })();
@@ -71,14 +75,15 @@ async function loadPrs(state: PrState, who: Who, fresh = false) {
 
 const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(:\d+)?$/i;
 
-// Names listed in the hosts file count as local too. Only listed names: an
+// Names in the hosts file or PRDASH_HOSTS count as local too. Only listed names: an
 // attacker's page that rebinds its own name to 127.0.0.1 still gets refused.
 let extra = { at: 0, names: new Set<string>() };
 async function isLocalHost(host: string): Promise<boolean> {
   if (LOCAL.test(host)) return true;
   if (Date.now() - extra.at > 2000) {
     const text = await Bun.file(hostsFile).text().catch(() => "");
-    extra = { at: Date.now(), names: new Set(text.split(/\s+/).filter(Boolean).map((h) => h.toLowerCase())) };
+    const names = `${text} ${Bun.env.PRDASH_HOSTS ?? ""}`.split(/[\s,]+/).filter(Boolean);
+    extra = { at: Date.now(), names: new Set(names.map((h) => h.toLowerCase())) };
   }
   return extra.names.has(host.toLowerCase().replace(/:\d+$/, ""));
 }
@@ -115,7 +120,7 @@ function api(handler: Handler) {
 async function signedIn(login: string | null): Promise<string> {
   if (!login) throw new BadRequest("say which account");
   const list = await accounts();
-  if (!list.some((a) => a.login === login)) throw new BadRequest(`${login} isn't signed in to gh`);
+  if (!list.some((a) => a.login === login)) throw new BadRequest(`${login} isn't one of the signed-in accounts`);
   return login;
 }
 
@@ -149,7 +154,7 @@ const repoOf = (r: RawRepo) => ({
 
 const server = Bun.serve({
   port: PORT,
-  hostname: "127.0.0.1",
+  hostname: BIND,
   // Bun closes a request after 10 idle seconds by default; a big org's repo list
   // or a first PR search can take longer.
   idleTimeout: 120,
@@ -163,7 +168,7 @@ const server = Bun.serve({
     "/repos": index,
 
     // For `prm status`: answers without touching gh or GitHub.
-    "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid, version: VERSION })) },
+    "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid, version: VERSION, accounts: await tokenSource().catch(() => "gh") })) },
 
     "/api/accounts": {
       GET: api(async (_req, url) => json({ accounts: await accounts(url.searchParams.has("fresh")) })),

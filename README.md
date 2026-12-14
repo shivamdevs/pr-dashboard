@@ -1,6 +1,7 @@
 # pr-dashboard
 
-A local dashboard of your GitHub pull requests across every account `gh` is signed in to. For each pull request
+A local dashboard of your GitHub pull requests across every account you use (each account `gh` is signed in to,
+or the tokens you give it). For each pull request
 it shows the review decision and reviewers, CI (failed, running, cancelled, passed, with links to each check),
 comments, unresolved review threads, the next step it needs (fix CI, resolve threads, wait for review, merge it…),
 and the PR it is stacked on. An overview sums up what needs you, and groups follow one change across
@@ -8,40 +9,90 @@ repositories until it ships.
 
 ## Run it
 
-`prm` runs the newest [release](https://github.com/shivamdevs/pr-dashboard/releases) in the background with
-alm's `serve`: alm clones this repo, checks out the release's tag, and keeps it running. Needs
-[alm](https://github.com/shivamdevs/alm), bun, gh and jq.
+It's a [Bun](https://bun.sh) server with no packages to install. Run it from a clone, as a container, or as a
+background service; it serves http://localhost:4280 in each case.
 
-The script is [`scripts/prm.sh`](scripts/prm.sh). alm runs it through a symlink, so this file is the one to edit:
+### From a clone
+
+Needs Bun 1.2 or newer, and [gh](https://cli.github.com) signed in (or tokens, see [Accounts](#accounts)).
 
 ```bash
-ln -s "$PWD/scripts/prm.sh" ~/.config/alm/scripts/prm.sh
+git clone https://github.com/shivamdevs/pr-dashboard && cd pr-dashboard
+bun run start
 ```
 
-Then:
+`bun run dev` reloads as you edit. Check out a [release](https://github.com/shivamdevs/pr-dashboard/releases)
+tag for a fixed version.
+
+### With Docker
+
+Images for linux/amd64 and linux/arm64 are on `ghcr.io/shivamdevs/pr-dashboard`, tagged with each release
+(`0.2.0`, `0.2`, `latest`).
+
+A container can't use your gh login (on macOS gh keeps tokens in the keychain), so give it tokens in a file, one
+per line. Using gh's own tokens for each account:
 
 ```bash
-prm up        # start the newest release → http://localhost:4280 (and https://pr.git)
+mkdir -p ~/.config/pr-dashboard
+(umask 077; for u in $(gh auth status --json hosts --jq '.hosts["github.com"][].login'); do gh auth token --user "$u"; done > ~/.config/pr-dashboard/tokens)
+```
+
+```bash
+docker run -d --name pr-dashboard --restart unless-stopped -p 127.0.0.1:4280:4280 -v pr-dashboard:/data -v ~/.config/pr-dashboard/tokens:/run/secrets/tokens:ro ghcr.io/shivamdevs/pr-dashboard
+```
+
+Tracked repositories and groups go in the `pr-dashboard` volume. To keep using the ones from a clone, mount the
+folder instead: `-v ~/.config/pr-dashboard:/data` (the tokens file is then already in it, and can be pointed at
+with `-e PRDASH_TOKENS_FILE=/data/tokens`). Publish the port on `127.0.0.1` only: anyone who can reach the
+dashboard can read what the tokens can. `docker build -t pr-dashboard .` builds the image from a clone.
+
+### As a background service with alm
+
+[alm](https://github.com/shivamdevs/alm)'s `serve` can run it in the background: it clones the repo, checks out
+the newest release and keeps it running. [`scripts/prm.sh`](scripts/prm.sh) wraps that as `prm` (needs alm, bun,
+gh and jq); `ln -s "$PWD/scripts/prm.sh" ~/.config/alm/scripts/prm.sh` adds it to alm.
+
+```bash
+prm up        # start the newest release → http://localhost:4280 (and https://pr.git through alm proxy)
 prm update    # move to the newest release and restart
 prm open      # start it if needed and open it
 prm down      # stop it
 prm status    # running? which version, and what it tracks
-prm version
 prm logs -f
 ```
 
-Under the hood that's `alm serve start github.com/shivamdevs/pr-dashboard@release:latest --name prm --port 4280`,
-and `alm serve pull prm` to update. `PRM_SOURCE` runs something else: `PRM_SOURCE=. prm up` runs this checkout
-while you work on it (`prm restart` after changes), and `PRM_SOURCE=github.com/shivamdevs/pr-dashboard@v0.1.0`
-pins a release. Running `prm up` without it switches back to the newest release.
+That's `alm serve start github.com/shivamdevs/pr-dashboard@release:latest --name prm --port 4280` underneath.
+`PRM_SOURCE=. prm up` runs a local checkout instead (`prm restart` after changes); a plain `prm up` goes back to
+the newest release.
 
-Or by hand: `bun run dev` (live reload) or `bun run start`. `PORT` picks the port.
+### Accounts
+
+It reads GitHub as one or more accounts, from the first of these that has any:
+
+1. `PRDASH_TOKENS`: tokens separated by commas, spaces or new lines.
+2. `PRDASH_TOKENS_FILE`: a file with one token per line (`#` starts a comment). The image sets it to
+   `/run/secrets/tokens`; a missing file is skipped.
+3. gh: every account `gh auth status` lists, with `gh auth token`.
+4. `GH_TOKEN` or `GITHUB_TOKEN`, when gh isn't installed.
+
+With tokens, each one names its own account, and the first is the default. A token needs `repo` and `read:org`
+(classic), or read access to pull requests, checks, contents and metadata (fine-grained).
+
+### Settings
+
+| Variable | Default | |
+| --- | --- | --- |
+| `PORT` | `4280` | |
+| `PRDASH_BIND` | `127.0.0.1` (`0.0.0.0` in the image) | the address to listen on |
+| `PRDASH_HOME` | `~/.config/pr-dashboard` (`/data` in the image) | where `state.json` is kept |
+| `PRDASH_HOSTS` | | extra host names it answers to, e.g. `pr.example.test` behind a proxy |
+| `PRDASH_TOKENS`, `PRDASH_TOKENS_FILE` | | see [Accounts](#accounts) |
 
 ### Releasing
 
 **Actions → Release → Run workflow**, then pick `patch`, `minor` or `major`; or push a `v*` tag. The workflow
-checks the server and the page build, tags the commit and publishes a GitHub release with generated notes.
-Then `prm update` picks it up. The sidebar shows the version that's running.
+checks the build, tags the commit, publishes a GitHub release with generated notes, and pushes the image to
+ghcr.io. The sidebar shows the version that's running.
 
 ## Using it
 
@@ -85,15 +136,15 @@ Each view has its own address, so a reload or a shared link opens the same thing
 
 ## How it works
 
-- `src/github.ts` reads the accounts from `gh auth status` and each account's token from `gh auth token`. The
+- `src/github.ts` reads the accounts from the given tokens, or from `gh auth status` and `gh auth token`. The
   tokens stay in the server process: they never reach the page or a log.
 - `src/prs.ts` asks GitHub's GraphQL search for the pull requests in the tracked repositories, up to 12
   repositories per query, and reduces each one to what the page shows. Groups' PRs are looked up by number
   (any state, any repository a signed-in account can read), 30 per query.
-- `src/server.ts` serves the page and a small JSON API on `127.0.0.1` only. It answers from its cache at once
+- `src/server.ts` serves the page and a small JSON API, on `127.0.0.1` unless `PRDASH_BIND` says otherwise. It answers from its cache at once
   and refreshes behind it, warms the open views at start, and the page keeps the last answer per view in the
   browser, so it paints before GitHub answers. It answers only requests addressed
-  to localhost, and takes changes only from its own page (same origin, JSON body), so other sites open in the
+  to localhost (or a name in `PRDASH_HOSTS` or the `hosts` file next to `state.json`), and takes changes only from its own page (same origin, JSON body), so other sites open in the
   browser can't read or change anything through it.
 - The tracked repositories and the groups are kept in `~/.config/pr-dashboard/state.json` (`$PRDASH_HOME`
   moves it).

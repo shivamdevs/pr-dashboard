@@ -36,7 +36,7 @@ export const reposPage = {
       .map(([owner, items]) => `<section class="group">
         <header class="group-head"><a class="group-name" href="https://github.com/${esc(owner)}" target="_blank" rel="noreferrer"${tip(`${owner} on GitHub`)}>${avatar(`https://github.com/${owner}.png?size=48`, owner, "", "")}<span>${esc(owner)}</span></a><span class="count">${n(items.length)}</span></header>
         <div class="table-wrap"><table class="table repos-table">
-          <thead><tr><th>Repository</th><th${tip("The gh account whose token reads it")}>Read as</th><th${tip("Your open PRs")}>Yours</th><th${tip("Your open PRs with something for you to do")}>Needs you</th><th${tip("Your open PRs with failing CI")}>CI failing</th><th${tip("Everyone's open PRs")}>Everyone</th><th>Added</th><th><span class="sr">Actions</span></th></tr></thead>
+          <thead><tr><th>Repository</th><th${tip("The account whose token reads it")}>Read as</th><th${tip("Your open PRs")}>Yours</th><th${tip("Your open PRs with something for you to do")}>Needs you</th><th${tip("Your open PRs with failing CI")}>CI failing</th><th${tip("Everyone's open PRs")}>Everyone</th><th>Added</th><th><span class="sr">Actions</span></th></tr></thead>
           <tbody>${items
             .map((t) => {
               const r = t.repo.toLowerCase();
@@ -45,7 +45,7 @@ export const reposPage = {
               const num = (v: number, tone: string, href: string) => (v ? `<a href="${esc(href)}"><b class="${tone ? `tone-${tone}` : ""}">${n(v)}</b></a>` : `<span class="muted">0</span>`);
               return `<tr>
                 <td><a class="repo-link" href="${esc(prsHref({ repo: [t.repo] }))}"${tip(`Pull requests in ${t.repo}`)}>${icon("repo", "dim")}${esc(t.repo.split("/")[1])}</a></td>
-                <td><span class="acct-chip${t.account === active ? "" : " other"}"${tip(t.account === active ? `${t.account} (gh's active account)` : t.account)}>${avatar(`https://github.com/${t.account}.png?size=48`, t.account, "", "")}${esc(t.account)}</span></td>
+                <td><span class="acct-chip${t.account === active ? "" : " other"}"${tip(t.account === active ? `${t.account} (the default account)` : t.account)}>${avatar(`https://github.com/${t.account}.png?size=48`, t.account, "", "")}${esc(t.account)}</span></td>
                 <td>${num(m.length, "", prsHref({ repo: [t.repo] }))}</td>
                 <td>${num(m.filter(needsYou).length, "serious", prsHref({ repo: [t.repo], quick: "you" }))}</td>
                 <td>${num(m.filter((p) => ciView(p).label === "Failing").length, "critical", prsHref({ repo: [t.repo], quick: "failing" }))}</td>

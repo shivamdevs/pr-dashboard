@@ -1,7 +1,7 @@
 name: Release
 
-# prm runs the newest release (alm serve …@release:latest; `prm update` moves to it).
-# Two ways to cut one:
+# Publishes a GitHub release and the image ghcr.io/shivamdevs/pr-dashboard:<version> (and
+# :latest), for linux/amd64 and linux/arm64. Two ways to cut one:
 #   1. Actions → Release → Run workflow → pick patch / minor / major
 #   2. git tag v1.2.3 && git push origin v1.2.3
 on:
@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release
@@ -25,6 +26,8 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -65,3 +68,34 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "${{ steps.tag.outputs.tag }}" --verify-tag --generate-notes --title "${{ steps.tag.outputs.tag }}"
+
+  image:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image tags
+        id: meta
+        run: |
+          tag=${{ needs.release.outputs.tag }}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          minor=${tag#v}; minor=${minor%.*}
+          echo "tags=$image:${tag#v},$image:$minor,$image:latest" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: VERSION=${{ needs.release.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

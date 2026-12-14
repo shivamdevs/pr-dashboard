@@ -1,12 +1,47 @@
-// Talks to GitHub as the accounts `gh` is signed in to. Tokens come from
-// `gh auth token`, stay in this process, and never reach the browser or a log.
+// Talks to GitHub as one or more accounts. Their tokens come from, in order:
+//   PRDASH_TOKENS        tokens separated by commas, spaces or new lines
+//   PRDASH_TOKENS_FILE   a file with one token per line (a Docker or Kubernetes secret)
+//   gh                   every account `gh auth status` lists, through `gh auth token`
+//   GH_TOKEN / GITHUB_TOKEN, when gh isn't installed
+// With tokens, the first one is the default account. Tokens stay in this process,
+// and never reach the browser or a log.
 import { $ } from "bun";
 
-const GH = Bun.which("gh") ?? "/opt/homebrew/bin/gh";
+const GH = Bun.which("gh");
 const HOST = "github.com";
 const API = "https://api.github.com";
 
 export type Account = { login: string; active: boolean; scopes: string; ok: boolean };
+export type Source = "tokens" | "gh";
+
+async function givenTokens(): Promise<string[]> {
+  let text = Bun.env.PRDASH_TOKENS ?? "";
+  if (Bun.env.PRDASH_TOKENS_FILE) {
+    // A missing file is skipped: the Docker image names one whether or not it's mounted.
+    text += "\n" + (await Bun.file(Bun.env.PRDASH_TOKENS_FILE).text().catch(() => ""));
+  }
+  if (!text.trim() && !GH) text = Bun.env.GH_TOKEN ?? Bun.env.GITHUB_TOKEN ?? "";
+  return [...new Set(text.split(/[\s,]+/).filter((t) => t && !t.startsWith("#")))];
+}
+
+export async function tokenSource(): Promise<Source> {
+  return (await givenTokens()).length ? "tokens" : "gh";
+}
+
+// Accounts from given tokens: each token says whose it is (GET /user).
+async function tokenAccounts(list: string[]): Promise<Account[]> {
+  return Promise.all(
+    list.map(async (value, i) => {
+      const res = await fetch(API + "/user", {
+        headers: { Authorization: `Bearer ${value}`, Accept: "application/vnd.github+json", "User-Agent": "pr-dashboard" },
+      }).catch(() => null);
+      const user = res?.ok ? ((await res.json()) as { login: string }) : null;
+      const login = user?.login ?? `token ${i + 1}`;
+      if (user) tokens.set(login, value);
+      return { login, active: i === 0, scopes: res?.headers.get("x-oauth-scopes") ?? "", ok: !!user };
+    }),
+  );
+}
 
 export class GitHubError extends Error {
   constructor(message: string, readonly status = 502) {
@@ -15,6 +50,12 @@ export class GitHubError extends Error {
 }
 
 export async function listAccounts(): Promise<Account[]> {
+  const given = await givenTokens();
+  if (given.length) return tokenAccounts(given);
+  if (!GH) {
+    const file = Bun.env.PRDASH_TOKENS_FILE ? ` or put them in ${Bun.env.PRDASH_TOKENS_FILE}` : "";
+    throw new GitHubError(`No GitHub accounts: set PRDASH_TOKENS${file}, or install gh and run gh auth login (see the README)`, 500);
+  }
   // `gh auth status` exits 1 when any account has a problem, but still prints the JSON.
   const out = await $`${GH} auth status --hostname ${HOST} --json hosts`.quiet().nothrow();
   const text = out.stdout.toString().trim();
@@ -33,6 +74,13 @@ const tokens = new Map<string, string>();
 async function token(login: string): Promise<string> {
   const known = tokens.get(login);
   if (known) return known;
+  if (!GH || (await givenTokens()).length) {
+    // Given tokens: learn their logins again (a token may have been replaced).
+    await tokenAccounts(await givenTokens());
+    const found = tokens.get(login);
+    if (found) return found;
+    throw new GitHubError(`No token for ${login}: add one to PRDASH_TOKENS`, 401);
+  }
   const out = await $`${GH} auth token --hostname ${HOST} --user ${login}`.quiet().nothrow();
   const value = out.stdout.toString().trim();
   if (out.exitCode !== 0 || !value) throw new GitHubError(`gh has no token for ${login}; run: gh auth login`, 401);
@@ -51,7 +99,7 @@ async function request(login: string, url: string, init: RequestInit = {}, retri
       ...init.headers,
     },
   });
-  // A token gh has since refreshed: read it again once.
+  // A token that has since been refreshed or replaced: read it again once.
   if (res.status === 401 && !retried) {
     tokens.delete(login);
     return request(login, url, init, true);

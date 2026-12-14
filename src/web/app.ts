@@ -48,7 +48,7 @@ function renderNav(page: Page) {
     item("/repos", ["repos"], "repo", "Repositories", store.tracked.length ? `<span class="nav-count">${n(store.tracked.length)}</span>` : ""));
 
   setHtml("accounts", store.accounts
-    .map((a) => `<a class="acct${a.active ? " active" : ""}${a.ok ? "" : " bad"}" href="https://github.com/${esc(a.login)}" target="_blank" rel="noreferrer"${tip(`${a.login}${a.active ? " · gh's active account" : ""}${a.ok ? "" : " · gh can't use this account"}\nscopes: ${a.scopes || "none"}`)}>${avatar(`https://github.com/${a.login}.png?size=48`, a.login, "", "")}<span class="nav-text">${esc(a.login)}</span></a>`)
+    .map((a) => `<a class="acct${a.active ? " active" : ""}${a.ok ? "" : " bad"}" href="https://github.com/${esc(a.login)}" target="_blank" rel="noreferrer"${tip(`${a.login}${a.active ? " · the default account" : ""}${a.ok ? "" : " · gh can't use this account"}\nscopes: ${a.scopes || "none"}`)}>${avatar(`https://github.com/${a.login}.png?size=48`, a.login, "", "")}<span class="nav-text">${esc(a.login)}</span></a>`)
     .join(""));
 
   const at = lastFetched();
