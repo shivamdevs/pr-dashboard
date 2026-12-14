@@ -1,4 +1,4 @@
-// The repositories being tracked, kept in a JSON file outside the project:
+// The repositories being tracked and the groups of pull requests, kept in a JSON file outside the project:
 // ~/.config/pr-dashboard/state.json (or $PRDASH_HOME/state.json).
 import { mkdir, rename } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -6,7 +6,18 @@ import { join } from "node:path";
 
 // `account` is the gh login whose token reads this repository.
 export type Tracked = { repo: string; account: string; addedAt: string };
-type State = { version: 1; tracked: Tracked[] };
+// A group: pull requests made for one change, often across repositories. `prs` holds
+// `owner/repo#number` references, so merged and closed ones stay in it.
+export type Group = {
+  id: string;
+  name: string;
+  description: string;
+  prs: string[];
+  createdAt: string;
+  updatedAt: string;
+  archived: boolean;
+};
+type State = { version: 1; tracked: Tracked[]; groups?: Group[] };
 
 const dir = Bun.env.PRDASH_HOME ?? join(Bun.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "pr-dashboard");
 const file = join(dir, "state.json");
@@ -60,3 +71,62 @@ export async function untrack(repo: string): Promise<Tracked[]> {
 }
 
 export const stateFile = file;
+
+// ---------------------------------------------------------------- groups --
+
+export async function groups(): Promise<Group[]> {
+  return (await load()).groups ?? [];
+}
+
+const slug = (name: string) =>
+  name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "group";
+
+function uniqueRefs(refs: string[]): string[] {
+  const seen = new Set<string>();
+  return refs.filter((r) => {
+    const key = r.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export async function createGroup(g: { name: string; description?: string; prs?: string[] }): Promise<Group> {
+  const s = await load();
+  const list = s.groups ?? [];
+  let id = slug(g.name);
+  while (list.some((x) => x.id === id)) id = `${slug(g.name)}-${Math.random().toString(36).slice(2, 6)}`;
+  const now = new Date().toISOString();
+  const group: Group = { id, name: g.name, description: g.description ?? "", prs: uniqueRefs(g.prs ?? []), createdAt: now, updatedAt: now, archived: false };
+  await save({ ...s, groups: [...list, group] });
+  return group;
+}
+
+export type GroupPatch = { name?: string; description?: string; archived?: boolean; add?: string[]; remove?: string[] };
+
+export async function updateGroup(id: string, patch: GroupPatch): Promise<Group | null> {
+  const s = await load();
+  const list = s.groups ?? [];
+  const at = list.findIndex((g) => g.id === id);
+  if (at < 0) return null;
+  const g = list[at];
+  const drop = new Set((patch.remove ?? []).map((r) => r.toLowerCase()));
+  const next: Group = {
+    ...g,
+    name: patch.name ?? g.name,
+    description: patch.description ?? g.description,
+    archived: patch.archived ?? g.archived,
+    prs: uniqueRefs([...g.prs, ...(patch.add ?? [])]).filter((r) => !drop.has(r.toLowerCase())),
+    updatedAt: new Date().toISOString(),
+  };
+  await save({ ...s, groups: list.with(at, next) });
+  return next;
+}
+
+export async function deleteGroup(id: string): Promise<boolean> {
+  const s = await load();
+  const list = s.groups ?? [];
+  if (!list.some((g) => g.id === id)) return false;
+  await save({ ...s, groups: list.filter((g) => g.id !== id) });
+  return true;
+}

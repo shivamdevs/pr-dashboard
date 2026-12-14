@@ -4,65 +4,28 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pull requests</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='4' cy='3.5' r='2' fill='none' stroke='%230aac23' stroke-width='1.5'/><circle cx='4' cy='12.5' r='2' fill='none' stroke='%230aac23' stroke-width='1.5'/><circle cx='12' cy='12.5' r='2' fill='none' stroke='%230aac23' stroke-width='1.5'/><path d='M4 5.5v5M12 10.5V6a2 2 0 0 0-2-2H7' fill='none' stroke='%230aac23' stroke-width='1.5'/></svg>" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='4' cy='3.5' r='2' fill='none' stroke='%237C3AED' stroke-width='1.5'/><circle cx='4' cy='12.5' r='2' fill='none' stroke='%237C3AED' stroke-width='1.5'/><circle cx='12' cy='12.5' r='2' fill='none' stroke='%237C3AED' stroke-width='1.5'/><path d='M4 5.5v5M12 10.5V6a2 2 0 0 0-2-2H7' fill='none' stroke='%237C3AED' stroke-width='1.5'/></svg>" />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <header class="top">
-      <h1><i data-icon="open"></i><span>Pull requests</span></h1>
-      <div class="accounts" id="accounts"></div>
-      <div class="spacer"></div>
-      <span class="updated" id="updated" aria-live="polite"></span>
-      <button class="btn" data-action="refresh" title="Refresh (r)"><i data-icon="refresh"></i><span class="label-text">Refresh</span></button>
-    </header>
-
-    <div class="layout">
-      <aside class="side">
-        <div class="side-head">
-          <h2>Repositories</h2>
-          <button class="btn small primary" data-action="open-picker" title="Track more repositories"><i data-icon="plus"></i>Add</button>
+    <div class="app" id="app">
+      <nav class="nav" aria-label="Main">
+        <a class="brand" href="/" id="brand"><span class="brand-mark"><i data-icon="open"></i></span><span class="nav-text">PR dashboard</span></a>
+        <div class="nav-links" id="nav-links"></div>
+        <div class="nav-foot">
+          <div class="accounts" id="accounts"></div>
+          <button class="nav-item" data-action="refresh" id="refresh"><i data-icon="refresh"></i><span class="nav-text" id="updated">Refresh</span></button>
+          <button class="nav-item" data-action="compact" id="compact"><i data-icon="back"></i><span class="nav-text">Collapse</span></button>
         </div>
-        <div id="tracked"></div>
-      </aside>
-
-      <main class="main">
-        <div class="filters">
-          <div class="seg" role="group" aria-label="Author" id="who">
-            <button data-who="mine"><i data-icon="user"></i>Mine</button>
-            <button data-who="all"><i data-icon="users"></i>Everyone</button>
-          </div>
-          <div class="seg" role="group" aria-label="State" id="state">
-            <button data-state="open"><i data-icon="open"></i>Open</button>
-            <button data-state="merged"><i data-icon="merged"></i>Merged</button>
-            <button data-state="closed"><i data-icon="closed"></i>Closed</button>
-          </div>
-          <label class="search"><i data-icon="search"></i>
-            <input type="search" id="search" placeholder="Filter by title, number, branch, author, label" aria-label="Filter pull requests" />
-            <kbd>/</kbd>
-          </label>
-          <label class="repo-pick-narrow"><i data-icon="repo"></i>
-            <select id="repo-select" aria-label="Repository"></select>
-          </label>
-          <button class="btn small primary add-narrow" data-action="open-picker" title="Track more repositories" aria-label="Add repositories"><i data-icon="plus"></i></button>
-          <label class="sort"><i data-icon="sort"></i>
-            <select id="sort" aria-label="Sort">
-              <option value="attention">Needs attention</option>
-              <option value="updated">Recently updated</option>
-              <option value="number">Number</option>
-            </select>
-          </label>
-        </div>
-        <div class="tiles" id="tiles"></div>
-        <div id="errors"></div>
-        <div id="list"></div>
-      </main>
+      </nav>
+      <main class="main" id="page"></main>
     </div>
 
     <dialog id="picker">
       <form method="dialog" class="picker">
         <header class="picker-head">
           <h2>Add repositories</h2>
-          <button class="btn ghost icon-only" value="close" aria-label="Close" title="Close (Esc)"><i data-icon="x"></i></button>
+          <button class="btn ghost icon-only" value="close" aria-label="Close" data-tip="Close (Esc)"><i data-icon="x"></i></button>
         </header>
         <div class="picker-body">
           <nav class="picker-owners">
@@ -73,7 +36,7 @@
           </nav>
           <section class="picker-repos">
             <div class="picker-tools">
-              <label class="search"><i data-icon="search"></i><input type="search" id="picker-filter" placeholder="Filter repositories" /></label>
+              <label class="search"><span class="i-slot"><i data-icon="search"></i></span><input type="search" id="picker-filter" placeholder="Filter repositories" /></label>
               <span class="or">or</span>
               <input type="text" id="picker-name" placeholder="owner/name" />
               <button class="btn" type="button" data-action="add-by-name"><i data-icon="plus"></i>Add by name</button>
@@ -100,6 +63,8 @@
         </footer>
       </form>
     </dialog>
+
+    <dialog id="modal" class="modal"></dialog>
 
     <script type="module" src="./app.ts"></script>
   </body>

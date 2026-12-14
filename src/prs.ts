@@ -15,7 +15,7 @@ export type PullRequest = {
   url: string;
   state: PrState;
   draft: boolean;
-  author: { login: string; avatar: string | null };
+  author: { login: string; avatar: string | null; bot: boolean };
   createdAt: string;
   updatedAt: string;
   mergedAt: string | null;
@@ -48,28 +48,33 @@ export type PullRequest = {
   pushedAt: string | null;
 };
 
+// Everything the page shows about one pull request; shared by the search and by lookups by number.
+const FIELDS = `
+fragment F on PullRequest {
+  number title url isDraft state createdAt updatedAt mergedAt closedAt
+  author { __typename login avatarUrl }
+  repository { nameWithOwner }
+  baseRefName headRefName headRepository { nameWithOwner } additions deletions changedFiles
+  mergeable mergeStateStatus reviewDecision totalCommentsCount
+  autoMergeRequest { enabledAt }
+  labels(first: 10) { nodes { name color } }
+  reviewRequests(first: 20) { nodes { requestedReviewer { __typename
+    ... on User { login avatarUrl } ... on Team { name } ... on Bot { login avatarUrl } ... on Mannequin { login avatarUrl } } } }
+  latestOpinionatedReviews(first: 20) { nodes { author { login avatarUrl } state submittedAt } }
+  reviewThreads(first: 100) { totalCount nodes { isResolved } }
+  commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state contexts(first: 100) { totalCount nodes { __typename
+    ... on CheckRun { name status conclusion detailsUrl startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
+    ... on StatusContext { context state targetUrl createdAt } } } } } } }
+}`;
+
 const QUERY = `
 query($q: String!, $first: Int!, $after: String) {
   search(query: $q, type: ISSUE, first: $first, after: $after) {
     pageInfo { hasNextPage endCursor }
-    nodes { ... on PullRequest {
-      number title url isDraft state createdAt updatedAt mergedAt closedAt
-      author { login avatarUrl }
-      repository { nameWithOwner }
-      baseRefName headRefName headRepository { nameWithOwner } additions deletions changedFiles
-      mergeable mergeStateStatus reviewDecision totalCommentsCount
-      autoMergeRequest { enabledAt }
-      labels(first: 10) { nodes { name color } }
-      reviewRequests(first: 20) { nodes { requestedReviewer { __typename
-        ... on User { login avatarUrl } ... on Team { name } ... on Bot { login avatarUrl } ... on Mannequin { login avatarUrl } } } }
-      latestOpinionatedReviews(first: 20) { nodes { author { login avatarUrl } state submittedAt } }
-      reviewThreads(first: 100) { totalCount nodes { isResolved } }
-      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state contexts(first: 100) { totalCount nodes { __typename
-        ... on CheckRun { name status conclusion detailsUrl startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
-        ... on StatusContext { context state targetUrl createdAt } } } } } } }
-    } }
+    nodes { ...F }
   }
-}`;
+}
+${FIELDS}`;
 
 const STATE_QUALIFIER: Record<PrState, string> = {
   open: "is:open",
@@ -140,7 +145,11 @@ function normalize(n: any): PullRequest {
     url: n.url,
     state: n.state === "MERGED" ? "merged" : n.state === "CLOSED" ? "closed" : "open",
     draft: n.isDraft,
-    author: { login: n.author?.login ?? "ghost", avatar: n.author?.avatarUrl ?? null },
+    author: {
+      login: n.author?.login ?? "ghost",
+      avatar: n.author?.avatarUrl ?? null,
+      bot: n.author?.__typename === "Bot" || /\[bot\]$|-bot$/i.test(n.author?.login ?? ""),
+    },
     createdAt: n.createdAt,
     updatedAt: n.updatedAt,
     mergedAt: n.mergedAt,
@@ -222,4 +231,71 @@ export async function pullRequests(tracked: Tracked[], state: PrState, who: Who,
     else for (const pr of r) prs.set(pr.id, pr);
   }
   return { prs: [...prs.values()], errors };
+}
+
+// Pull requests by `owner/repo#number`, whatever their state: for groups, whose PRs may be
+// merged, closed or in repositories nobody tracks. Each one is read with the first account
+// in `accountsFor(repo)` that can see it.
+export const REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
+const REFS_PER_QUERY = 30;
+
+export async function byRefs(
+  refs: string[],
+  accountsFor: (repo: string) => string[],
+): Promise<{ prs: PullRequest[]; missing: { ref: string; message: string }[] }> {
+  const found = new Map<string, PullRequest>();
+  const why = new Map<string, string>();
+  let left = [...new Set(refs.filter((r) => REF.test(r)))];
+  for (let attempt = 0; left.length; attempt++) {
+    const byAccount = new Map<string, string[]>();
+    for (const ref of left) {
+      const account = accountsFor(ref.split("#")[0])[attempt];
+      if (account) byAccount.set(account, [...(byAccount.get(account) ?? []), ref]);
+    }
+    if (!byAccount.size) break;
+    const jobs: Promise<void>[] = [];
+    for (const [account, list] of byAccount) {
+      for (let i = 0; i < list.length; i += REFS_PER_QUERY) {
+        const chunk = list.slice(i, i + REFS_PER_QUERY);
+        jobs.push(
+          lookup(account, chunk)
+            .then((prs) => {
+              for (const [ref, pr] of prs) found.set(ref, pr);
+              for (const ref of chunk) if (!prs.has(ref)) why.set(ref, `${account} can't see it`);
+            })
+            .catch((e: Error) => {
+              for (const ref of chunk) why.set(ref, e.message);
+            }),
+        );
+      }
+    }
+    await Promise.all(jobs);
+    left = left.filter((r) => !found.has(r) && byAccount.size);
+    if (left.every((r) => !accountsFor(r.split("#")[0])[attempt + 1])) break;
+  }
+  const missing = [...new Set(refs)].filter((r) => !found.has(r)).map((ref) => ({ ref, message: why.get(ref) ?? "not a pull request reference" }));
+  return { prs: [...found.values()], missing };
+}
+
+async function lookup(account: string, refs: string[]): Promise<Map<string, PullRequest>> {
+  const byRepo = Map.groupBy(refs, (r) => r.split("#")[0]);
+  const parts: string[] = [];
+  const keys: [string, string, string][] = []; // [repo alias, pr alias, ref]
+  let r = 0;
+  for (const [repo, list] of byRepo) {
+    const [owner, name] = repo.split("/");
+    const prs = list.map((ref, i) => {
+      keys.push([`r${r}`, `p${i}`, ref]);
+      return `p${i}: pullRequest(number: ${Number(ref.split("#")[1])}) { ...F }`;
+    });
+    parts.push(`r${r}: repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${prs.join(" ")} }`);
+    r++;
+  }
+  const data = await graphql<Record<string, Record<string, any> | null>>(account, `query { ${parts.join("\n")} }\n${FIELDS}`, {});
+  const out = new Map<string, PullRequest>();
+  for (const [ra, pa, ref] of keys) {
+    const node = data?.[ra]?.[pa];
+    if (node?.number) out.set(ref, normalize(node));
+  }
+  return out;
 }

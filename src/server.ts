@@ -3,8 +3,8 @@
 // so another site open in the browser can't read pull requests through it.
 import index from "./web/index.html";
 import { GitHubError, listAccounts, rest, restAll, type Account } from "./github";
-import { pullRequests, type PrResult, type PrState, type Who } from "./prs";
-import { hostsFile, stateFile, track, tracked, untrack } from "./store";
+import { byRefs, pullRequests, REF, type PrResult, type PrState, type Who } from "./prs";
+import { createGroup, deleteGroup, groups, hostsFile, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
 
 const PORT = Number(Bun.env.PORT ?? 4280);
 
@@ -83,11 +83,11 @@ function json(value: unknown, status = 200) {
   return Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-type Handler = (req: Request, url: URL) => Promise<Response>;
+type Handler = (req: Request & { params?: Record<string, string> }, url: URL) => Promise<Response>;
 
 // Local requests only; a change must come from this page (same origin, JSON body).
 function api(handler: Handler) {
-  return async (req: Request) => {
+  return async (req: Request & { params?: Record<string, string> }) => {
     const host = req.headers.get("host") ?? "";
     if (!(await isLocalHost(host))) return json({ error: "not a local request" }, 403);
     if (req.method !== "GET") {
@@ -114,6 +114,19 @@ async function signedIn(login: string | null): Promise<string> {
 }
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+const text = (v: unknown, what: string, max: number) => {
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") throw new BadRequest(`${what} must be text`);
+  if (v.length > max) throw new BadRequest(`${what} is longer than ${max} characters`);
+  return v.trim();
+};
+const refList = (v: unknown, what: string) => {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v) || v.some((r) => typeof r !== "string" || !REF.test(r))) throw new BadRequest(`${what}: write each as owner/repo#number`);
+  if (v.length > 200) throw new BadRequest(`${what}: at most 200`);
+  return v as string[];
+};
 const OWNER = /^[A-Za-z0-9-]+$/;
 
 type RawRepo = { full_name: string; private: boolean; archived: boolean; fork: boolean; pushed_at: string; description: string | null };
@@ -136,7 +149,12 @@ const server = Bun.serve({
   idleTimeout: 120,
   development: Bun.env.NODE_ENV !== "production",
   routes: {
+    // The page's own paths, so a reload or a shared link opens the same view.
     "/": index,
+    "/prs": index,
+    "/groups": index,
+    "/groups/:id": index,
+    "/repos": index,
 
     // For `prm status`: answers without touching gh or GitHub.
     "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid })) },
@@ -225,6 +243,60 @@ const server = Bun.serve({
         const logins = (await accounts()).filter((a) => a.ok).map((a) => a.login);
         const result = await loadPrs(state, who, fresh);
         return json({ ...result, tracked: list, me: logins });
+      }),
+    },
+
+    // Pull requests by reference, in any state and any repository an account can read.
+    "/api/prs/refs": {
+      GET: api(async (_req, url) => {
+        const refs = (url.searchParams.get("refs") ?? "").split(",").filter(Boolean);
+        if (refs.length > 300) throw new BadRequest("at most 300 references");
+        const bad = refs.find((r) => !REF.test(r));
+        if (bad) throw new BadRequest(`not a pull request reference: ${bad}`);
+        const fresh = url.searchParams.has("fresh");
+        const list = await tracked();
+        const logins = (await accounts()).filter((a) => a.ok);
+        const active = logins.filter((a) => a.active).map((a) => a.login);
+        const others = logins.filter((a) => !a.active).map((a) => a.login);
+        const accountsFor = (repo: string) => {
+          const own = list.find((t) => t.repo.toLowerCase() === repo.toLowerCase())?.account;
+          return [...new Set([...(own ? [own] : []), ...active, ...others])];
+        };
+        const key = `refs:${[...refs].sort().join(",")}`;
+        const result = await cached(key, 20_000, fresh, async () => ({ ...(await byRefs(refs, accountsFor)), fetchedAt: new Date().toISOString() }), true);
+        return json(result);
+      }),
+    },
+
+    "/api/groups": {
+      GET: api(async () => json({ groups: await groups() })),
+      POST: api(async (req) => {
+        const body = (await req.json()) as Record<string, unknown>;
+        const name = text(body.name, "name", 120);
+        if (!name) throw new BadRequest("give the group a name");
+        const group = await createGroup({ name, description: text(body.description, "description", 2000), prs: refList(body.prs, "prs") });
+        return json({ group, groups: await groups() });
+      }),
+    },
+
+    "/api/groups/:id": {
+      PATCH: api(async (req) => {
+        const body = (await req.json()) as Record<string, unknown>;
+        const patch: GroupPatch = {
+          name: text(body.name, "name", 120),
+          description: text(body.description, "description", 2000),
+          archived: typeof body.archived === "boolean" ? body.archived : undefined,
+          add: refList(body.add, "add"),
+          remove: refList(body.remove, "remove"),
+        };
+        if (patch.name === "") throw new BadRequest("give the group a name");
+        const group = await updateGroup(req.params?.id ?? "", patch);
+        if (!group) return json({ error: "no such group" }, 404);
+        return json({ group, groups: await groups() });
+      }),
+      DELETE: api(async (req) => {
+        if (!(await deleteGroup(req.params?.id ?? ""))) return json({ error: "no such group" }, 404);
+        return json({ groups: await groups() });
       }),
     },
 
