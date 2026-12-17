@@ -1,6 +1,6 @@
 // /groups and /groups/:id: pull requests grouped by the change they're for, often
 // across repositories, with how far each change has got.
-import { groupById, list, loadRefs, prByRef, store, want } from "../data";
+import { groupById, list, loadRefs, prByRef, showing, store, want } from "../data";
 import { addPrsDialog, deleteGroupFlow, editGroupDialog, newGroupDialog, removeFromGroup, setArchived } from "../groupui";
 import { ago, badge, copy, el, esc, help, icon, n, on, plural, tip, setHtml } from "../lib";
 import { groupStats, nextStep, refOf, STEPS, suggestGroups, type Group, type PR } from "../model";
@@ -48,7 +48,9 @@ export const groupsPage = {
   update() {
     const active = store.groups.filter((g) => !g.archived);
     const archived = store.groups.filter((g) => g.archived);
-    loadRefs((showArchived ? store.groups : active).flatMap((g) => g.prs));
+    const refs = (showArchived ? store.groups : active).flatMap((g) => g.prs);
+    showing(refs);
+    loadRefs(refs);
     const source = want("open:all").loaded ? list("open:all").prs : want("open:mine").prs;
     const grouped = new Set(store.groups.flatMap((g) => g.prs.map((r) => r.toLowerCase())));
     const suggestions = suggestGroups(source, grouped).filter((s) => !dismissed.has(s.key));
@@ -94,6 +96,7 @@ export const groupPage = {
         : `<div class="empty"><span class="spin"></span>Loading…</div>`);
       return;
     }
+    showing(g.prs);
     loadRefs(g.prs);
     const s = stats(g);
     const order = (a: PR, b: PR) => nextStep(a).rank - nextStep(b).rank || a.repo.localeCompare(b.repo);

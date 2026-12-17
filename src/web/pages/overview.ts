@@ -1,6 +1,6 @@
 // /: where everything stands, for you. Your PRs that need you, reviews you're asked for,
 // what's waiting on others, groups in flight, and each repository at a glance.
-import { loadRefs, prByRef, store, want } from "../data";
+import { loadRefs, prByRef, showing, store, want } from "../data";
 import { hiddenBy, prsHref, QUICK, savedFilters, saveFilters } from "../filters";
 import { age, ago, badge, days, el, esc, help, icon, n, on, plural, tip, setHtml } from "../lib";
 import { ciView, groupStats, needsYou, nextStep, STEPS, type PR } from "../model";
@@ -27,6 +27,7 @@ export const overviewPage = {
     const all = allE.prs.filter(shown);
     const merged = mergedE.prs.filter((p) => days(p.mergedAt) <= 7);
     const groups = store.groups.filter((g) => !g.archived);
+    showing([...mineE.prs.map((p) => `${p.repo}#${p.number}`), ...groups.flatMap((g) => g.prs)]);
     loadRefs(groups.flatMap((g) => g.prs));
 
     setHtml("ov-hide", ["drafts", "bots"]

@@ -140,7 +140,7 @@ setInterval(() => document.visibilityState === "visible" && refreshAll(), 120_00
 setInterval(() => renderNav(current().page), 30_000);
 document.addEventListener("visibilitychange", () => {
   const at = lastFetched();
-  if (document.visibilityState === "visible" && (!at || Date.now() - new Date(at).getTime() > 60_000)) refreshAll();
+  if (document.visibilityState === "visible" && at && Date.now() - new Date(at).getTime() > 60_000) refreshAll();
 });
 
 // ------------------------------------------------------------------ start --

@@ -1,6 +1,10 @@
 // Everything loaded from the server, kept in one place. Each list of pull requests
 // (open/merged/closed × mine/everyone) is loaded on first use, kept in the browser so
 // the page paints at once next time, and reloaded when it gets old.
+//
+// A list arrives in about a second with the details the server has; the details it lacks
+// (review, CI, threads, merge state) come after, a few PRs a request, what's on screen
+// first, and each batch is drawn as it lands.
 import { api } from "./lib";
 import { refOf, type Account, type Group, type PR, type Tracked } from "./model";
 
@@ -94,10 +98,17 @@ export async function loadList(key: ListKey, fresh = false) {
   try {
     const r = await api(`/api/prs?state=${state}&who=${who}${fresh ? "&fresh=1" : ""}`);
     if (mine !== e.request) return;
-    Object.assign(e, { prs: r.prs, errors: r.errors, fetchedAt: r.fetchedAt });
+    // Keep details already in the browser where the server has none yet (it restarted).
+    const known = new Map(e.prs.map((p) => [p.id, p]));
+    const prs = (r.prs as PR[]).map((p) => {
+      const had = known.get(p.id);
+      return p.partial && had && !had.partial ? { ...had, ...listedFields(p), detail: "stale" as const } : p;
+    });
+    Object.assign(e, { prs, errors: r.errors, fetchedAt: r.fetchedAt });
     store.me = r.me;
     store.tracked = r.tracked;
-    writeSnap(`snap:${key}`, { prs: r.prs, fetchedAt: r.fetchedAt, me: r.me, tracked: r.tracked });
+    saveSoon();
+    need(prs.filter((p) => p.detail !== "fresh"));
     // The server answers from its cache first; an old answer means ask for a new one.
     stale = !fresh && Date.now() - new Date(r.fetchedAt).getTime() > 60_000;
   } catch (err) {
@@ -111,6 +122,99 @@ export async function loadList(key: ListKey, fresh = false) {
 }
 
 export const anyLoading = () => [...store.lists.values()].some((e) => e.loading) || store.refsLoading > 0;
+
+// A list's own fields, laid over older details.
+const listedFields = (p: PR) => ({
+  title: p.title, draft: p.draft, state: p.state, author: p.author, updatedAt: p.updatedAt, mergedAt: p.mergedAt,
+  closedAt: p.closedAt, base: p.base, head: p.head, headRepo: p.headRepo, additions: p.additions, deletions: p.deletions,
+  files: p.files, labels: p.labels,
+});
+
+// Snapshots are written a moment after the last change, not on every batch.
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+function saveSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    for (const [key, e] of store.lists) if (e.fetchedAt) writeSnap(`snap:${key}`, { prs: e.prs, fetchedAt: e.fetchedAt, me: store.me, tracked: store.tracked });
+    writeSnap("snap:refs", [...store.refs.values()].slice(-300));
+  }, 1500);
+}
+
+// ---------------------------------------------------------------- details --
+
+const BATCH = 6;
+const PARALLEL = 4;
+type Want = { ref: string; updatedAt: string; settling: boolean };
+const queue = new Map<string, Want>();
+const asked = new Map<string, number>(); // lowercase ref → when its details were last asked for
+let running = 0;
+let onScreen = new Set<string>();
+
+// Still settling: CI running or GitHub still checking mergeability; worth asking first.
+const settling = (p: PR) =>
+  p.state === "open" && (p.ci.state === "PENDING" || p.ci.state === "EXPECTED" || p.merge.mergeable === "UNKNOWN");
+
+function need(prs: PR[]) {
+  for (const p of prs) {
+    const k = refOf(p).toLowerCase();
+    if (Date.now() - (asked.get(k) ?? 0) < 10_000) continue;
+    queue.set(k, { ref: refOf(p), updatedAt: p.updatedAt, settling: !p.partial && settling(p) });
+  }
+  pump();
+}
+
+// The page says what it's showing, in order; those PRs' details are fetched first.
+export function showing(refs: string[]) {
+  const next = new Set(refs.slice(0, 120).map((r) => r.toLowerCase()));
+  if (next.size === onScreen.size && [...next].every((r) => onScreen.has(r))) return;
+  onScreen = next;
+  pump();
+}
+
+function rank(w: Want, k: string) {
+  return onScreen.has(k) ? 0 : w.settling ? 1 : 2;
+}
+
+function pump() {
+  let started = false;
+  while (running < PARALLEL && queue.size) {
+    const next = [...queue.entries()]
+      .sort(([ka, a], [kb, b]) => rank(a, ka) - rank(b, kb) || b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, BATCH);
+    for (const [k] of next) {
+      queue.delete(k);
+      asked.set(k, Date.now());
+    }
+    running++;
+    started = true;
+    fetchDetails(next.map(([, w]) => w.ref)).finally(() => {
+      running--;
+      store.refsLoading = running + queue.size;
+      changed();
+      pump();
+    });
+  }
+  store.refsLoading = running + queue.size;
+  if (started) changed();
+}
+
+async function fetchDetails(refs: string[]) {
+  try {
+    const res = await api(`/api/prs/refs?refs=${encodeURIComponent(refs.join(","))}`);
+    const byId = new Map((res.prs as PR[]).map((p) => [p.id, { ...p, detail: "fresh" as const }]));
+    for (const p of byId.values()) {
+      store.refs.set(refOf(p).toLowerCase(), p);
+      store.missing.delete(refOf(p).toLowerCase());
+    }
+    for (const e of store.lists.values()) {
+      if (e.prs.some((p) => byId.has(p.id))) e.prs = e.prs.map((p) => byId.get(p.id) ?? p);
+    }
+    for (const m of res.missing as { ref: string; message: string }[]) store.missing.set(m.ref.toLowerCase(), m.message);
+    saveSoon();
+  } catch (e) {
+    for (const r of refs) store.missing.set(r.toLowerCase(), (e as Error).message);
+  }
+}
 export function lastFetched(): string | null {
   const times = [...store.lists.values()].map((e) => e.fetchedAt).filter(Boolean) as string[];
   return times.sort().at(-1) ?? null;
@@ -180,31 +284,23 @@ export function prByRef(ref: string): PR | undefined {
   return best;
 }
 
-const refsAt = new Map<string, number>();
-// Look up PRs by reference (merged and closed ones included), at most once a minute each.
-export async function loadRefs(refs: string[], fresh = false) {
-  const wanted = [...new Set(refs.map((r) => r.toLowerCase()))].filter((r) => fresh || Date.now() - (refsAt.get(r) ?? 0) > 60_000);
-  if (!wanted.length) return;
-  for (const r of wanted) refsAt.set(r, Date.now());
-  store.refsLoading++;
-  changed();
-  try {
-    for (let i = 0; i < wanted.length; i += 100) {
-      const chunk = wanted.slice(i, i + 100);
-      const original = chunk.map((r) => refs.find((x) => x.toLowerCase() === r) ?? r);
-      const res = await api(`/api/prs/refs?refs=${encodeURIComponent(original.join(","))}${fresh ? "&fresh=1" : ""}`);
-      for (const p of res.prs as PR[]) {
-        store.refs.set(refOf(p).toLowerCase(), p);
-        store.missing.delete(refOf(p).toLowerCase());
-      }
-      for (const m of res.missing as { ref: string; message: string }[]) store.missing.set(m.ref.toLowerCase(), m.message);
-    }
-    writeSnap("snap:refs", [...store.refs.values()].slice(-300));
-  } catch (e) {
-    for (const r of wanted) store.missing.set(r, (e as Error).message);
+// Groups' PRs by reference (merged and closed ones included), through the same queue.
+// Skipped unless `fresh`: merged and closed ones (they don't change), ones a list keeps
+// current, and anything asked for in the last minute.
+const inAList = (p: PR) => [...store.lists.values()].some((e) => e.prs.some((x) => x.id === p.id));
+export function loadRefs(refs: string[], fresh = false) {
+  const wanted: PR[] = [];
+  for (const ref of new Set(refs)) {
+    const k = ref.toLowerCase();
+    const have = prByRef(ref);
+    if (!fresh && Date.now() - (asked.get(k) ?? 0) < 60_000) continue;
+    if (!fresh && have && !have.partial && have.state !== "open") continue;
+    if (!fresh && have && have.detail === "fresh" && inAList(have)) continue;
+    if (fresh) asked.delete(k);
+    const [repo, number] = ref.split("#");
+    wanted.push(have ?? ({ repo, number: Number(number), updatedAt: "", state: "open", partial: true } as PR));
   }
-  store.refsLoading--;
-  changed();
+  need(wanted);
 }
 
 export async function loadAccounts() {
@@ -218,7 +314,8 @@ export async function loadAccounts() {
 }
 
 // Reload whatever has been looked at, from GitHub rather than the server's cache.
+// A list already loading is left to finish: starting again would throw its answer away.
 export function refreshAll() {
-  for (const key of store.lists.keys()) loadList(key, true);
-  loadGroups().then(() => loadRefs(store.groups.flatMap((g) => g.prs), true));
+  for (const [key, e] of store.lists) if (!e.loading) loadList(key, true);
+  loadGroups().then(() => loadRefs(store.groups.flatMap((g) => g.prs)));
 }

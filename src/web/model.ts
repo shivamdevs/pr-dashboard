@@ -20,6 +20,10 @@ export type PR = {
   threads: { total: number; unresolved: number };
   merge: { mergeable: string; status: string; autoMerge: boolean };
   pushedAt: string | null;
+  /** Only the list's fields so far: review, CI, threads and merge state are on their way. */
+  partial?: boolean;
+  /** How current the details are: fresh, stale (older ones shown) or none. */
+  detail?: "fresh" | "stale" | "none";
 };
 export type Account = { login: string; active: boolean; scopes: string; ok: boolean };
 export type Tracked = { repo: string; account: string; addedAt: string };
@@ -30,7 +34,12 @@ export type View = { tone: Tone; icon: string; label: string };
 
 export const isBot = (p: PR) => !!p.author.bot || /\[bot\]$|-bot$/i.test(p.author.login);
 
+const LOADING: View = { tone: "neutral", icon: "clock", label: "Loading" };
+// Still to come for an open PR; a merged or closed one already says what matters.
+const waiting = (p: PR) => !!p.partial && p.state === "open";
+
 export function reviewView(p: PR): View {
+  if (waiting(p)) return LOADING;
   const d = p.review.decision;
   if (d === "APPROVED") return { tone: "good", icon: "check", label: "Approved" };
   if (d === "CHANGES_REQUESTED") return { tone: "critical", icon: "x", label: "Changes requested" };
@@ -40,6 +49,7 @@ export function reviewView(p: PR): View {
 }
 
 export function ciView(p: PR): View {
+  if (waiting(p)) return LOADING;
   const s = p.ci.state;
   if (s === "SUCCESS") return { tone: "good", icon: "check", label: "Passing" };
   if (s === "FAILURE" || s === "ERROR") return { tone: "critical", icon: "x", label: "Failing" };
@@ -50,6 +60,7 @@ export function ciView(p: PR): View {
 export function mergeView(p: PR): View {
   if (p.state === "merged") return { tone: "merged", icon: "merged", label: `Merged ${ago(p.mergedAt)}` };
   if (p.state === "closed") return { tone: "neutral", icon: "closed", label: `Closed ${ago(p.closedAt)}` };
+  if (waiting(p)) return LOADING;
   if (p.draft) return { tone: "neutral", icon: "draft", label: "Draft" };
   if (p.merge.mergeable === "CONFLICTING" || p.merge.status === "DIRTY") return { tone: "critical", icon: "conflict", label: "Conflicts" };
   switch (p.merge.status) {
@@ -83,6 +94,7 @@ export const STEPS: Record<string, { tone: Tone; icon: string; name: string; ran
   blocked: { tone: "warning", icon: "dot", name: "Blocked by rules", rank: 5, help: "Branch protection blocks the merge for a reason GitHub doesn't name here." },
   draft: { tone: "neutral", icon: "draft", name: "Draft", rank: 6, help: "Still a draft; mark it ready for review when it is." },
   checking: { tone: "neutral", icon: "clock", name: "GitHub is checking", rank: 7, help: "GitHub hasn't worked out yet whether it can merge." },
+  loading: { tone: "neutral", icon: "clock", name: "Loading", rank: 8, help: "Its review, CI and merge state are on their way." },
   done: { tone: "merged", icon: "merged", name: "Done", rank: 9, help: "Merged or closed." },
 };
 
@@ -91,6 +103,7 @@ export function nextStep(p: PR): Step {
   const s = (key: string, label = STEPS[key].name): Step => ({ key, tone: STEPS[key].tone, icon: STEPS[key].icon, label, rank: STEPS[key].rank });
   if (p.state === "merged") return { ...s("done"), label: `Merged ${ago(p.mergedAt)}` };
   if (p.state === "closed") return { ...s("done"), tone: "neutral", icon: "closed", label: `Closed ${ago(p.closedAt)}` };
+  if (waiting(p)) return s("loading");
   if (p.merge.mergeable === "CONFLICTING" || p.merge.status === "DIRTY") return s("conflicts");
   const failing = p.ci.counts.fail;
   if (ciView(p).label === "Failing") return s("ci", failing ? `Fix ${plural(failing, "failing check")}` : "Fix CI");
