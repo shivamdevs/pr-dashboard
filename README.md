@@ -188,11 +188,18 @@ it. Anything that can reach it can change your groups, but nothing it offers cha
 - `src/github.ts` finds the accounts' tokens (given tokens, gh, `GH_TOKEN` or git's credential helper) and calls
   GitHub's APIs with them. The
   tokens stay in the server process: they never reach the page or a log.
-- `src/prs.ts` asks GitHub's GraphQL search for the pull requests in the tracked repositories, up to 12
-  repositories per query, and reduces each one to what the page shows. Groups' PRs are looked up by number
-  (any state, any repository a signed-in account can read), 30 per query.
+- `src/prs.ts` loads in two steps. The list is one quick GraphQL search for the tracked repositories (title,
+  branches, author, labels, size: about a second for 70 PRs). Each PR's details (reviews, CI checks, threads,
+  merge state) cost far more, so they are looked up by number, a few PRs per query, and kept per PR. A PR's
+  details are fetched again only when it changed, while its CI runs or GitHub is still checking it, or after
+  10 minutes; merged and closed PRs keep theirs. At most 6 calls per account go to GitHub at once, and list
+  searches go ahead of detail lookups.
+- The page shows the list as soon as it arrives, with "Loading" where details are still to come, and asks for
+  the missing details 6 PRs a request, 4 requests at a time: first the PRs on screen (the filtered list, the
+  group you're looking at), then ones whose CI is running, then the newest. Each batch is drawn as it lands.
+  Groups' PRs are looked up the same way (any state, any repository a signed-in account can read).
 - `src/server.ts` serves the page and a small JSON API, on `127.0.0.1` unless `PRDASH_BIND` says otherwise. It answers from its cache at once
-  and refreshes behind it, warms the open views at start, and the page keeps the last answer per view in the
+  and refreshes behind it, warms the open views (details included) at start, and the page keeps the last answer per view in the
   browser, so it paints before GitHub answers. It answers only requests addressed
   to localhost (or a name in `PRDASH_HOSTS` or the `hosts` file next to `state.json`), and takes changes only from its own page (same origin, JSON body), so other sites open in the
   browser can't read or change anything through it.

@@ -1,10 +1,10 @@
 // /prs: the pull requests in the tracked repositories, filtered, sorted and grouped.
-import { groupsOf, list, store, want, type ListKey } from "../data";
+import { groupsOf, list, showing, store, want, type ListKey } from "../data";
 import {
   activeChips, AGE, applyFilters, CI, filterCount, fromQuery, NO_FILTERS, QUICK, REVIEW, savedQuery, saveFilters, toQuery, type Filters,
 } from "../filters";
 import { avatar, el, esc, help, icon, n, on, plural, tip, setHtml } from "../lib";
-import { nextStep, STEPS, type PR } from "../model";
+import { nextStep, refOf, STEPS, type PR } from "../model";
 import { current, setQuery, type Route } from "../router";
 import { bulkBar, prRow, rows, stackIndex } from "../rows";
 
@@ -85,7 +85,8 @@ export const prsPage = {
 
     const base = applyFilters(e.prs, f);
     const quick = QUICK.find((q) => q.key === f.quick);
-    const shown = base.filter((p) => !quick || quick.test(p, store.me));
+    const shown = base.filter((p) => !quick || (p.partial && p.state === "open") || quick.test(p, store.me));
+    showing(sections(f, shown).flatMap((s) => s.items.map(refOf)));
     const hiddenCount = e.prs.length - base.length;
     setHtml("prs-sub", e.loaded
       ? `${plural(shown.length, f.state === "open" ? "open pull request" : `${f.state} pull request`)}${f.who === "mine" ? " by you" : ""} in ${plural(new Set(shown.map((p) => p.repo)).size, "repository", "repositories")}${hiddenCount ? ` · <button class="link" data-action="clear-filters">${n(hiddenCount)} hidden by filters</button>` : ""}`
@@ -106,15 +107,17 @@ export const prsPage = {
 };
 
 function renderTiles(f: Filters, base: PR[]) {
-  const tile = (k: string, label: string, count: number, tone: string, ic: string, helpText: string) =>
-    `<button class="tile${f.quick === k ? " on" : ""}${count ? "" : " zero"}" data-action="quick" data-key="${k}" aria-pressed="${f.quick === k}"${tip(`${helpText}\n${f.quick === k ? "Click to show all" : "Click to show only these"}`)}>
+  // Counts that need details say "…" until every PR's details are in.
+  const waiting = base.some((p) => p.partial && p.state === "open");
+  const tile = (k: string, label: string, count: number, tone: string, ic: string, helpText: string, exact = true) =>
+    `<button class="tile${f.quick === k ? " on" : ""}${count || !exact ? "" : " zero"}" data-action="quick" data-key="${k}" aria-pressed="${f.quick === k}"${tip(`${helpText}\n${f.quick === k ? "Click to show all" : "Click to show only these"}`)}>
        <span class="tile-label"><span class="tone-${tone}">${icon(ic)}</span><span>${esc(label)}</span></span>
-       <span class="tile-value">${n(count)}</span></button>`;
+       <span class="tile-value">${exact ? n(count) : `${count ? n(count) : ""}…`}</span></button>`;
   setHtml("tiles", tile("", f.state === "open" ? "Open" : f.state === "merged" ? "Merged" : "Closed", base.length, f.state === "merged" ? "merged" : f.state === "closed" ? "neutral" : "good", f.state, "Everything the filters let through") +
     QUICK.filter((q) => f.state === "open" || !q.open)
       .filter((q) => q.key !== "drafts" || !f.hide.includes("drafts"))
       .filter((q) => q.key !== "requested" || f.who === "all")
-      .map((q) => tile(q.key, q.label, base.filter((p) => q.test(p, store.me)).length, q.tone, q.icon, q.help))
+      .map((q) => tile(q.key, q.label, base.filter((p) => q.test(p, store.me)).length, q.tone, q.icon, q.help, !waiting || q.key === "drafts"))
       .join(""));
 }
 

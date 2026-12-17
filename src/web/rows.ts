@@ -73,8 +73,11 @@ export function prRow(p: PR, ctx: RowCtx): string {
       : `<span class="tone-good">${icon("thread")}</span>${plural(p.threads.total, "thread")} resolved`
     : `<span class="muted">${icon("thread")}No threads</span>`;
   const groups = groupsOf(p).filter((g) => g.id !== ctx.group?.id);
+  // Only the list's fields so far: the other cells say so rather than show zeros.
+  const later = !!p.partial && p.state === "open";
+  const loading = `<span class="loading-cell"${tip("On its way from GitHub")}><span class="spin"></span>Loading</span>`;
 
-  return `<article class="pr${open ? " open" : ""}${picked ? " picked" : ""}" data-id="${esc(p.id)}">
+  return `<article class="pr${open ? " open" : ""}${picked ? " picked" : ""}${later ? " partial" : ""}" data-id="${esc(p.id)}">
     <div class="pr-title-cell">
       ${ctx.selectable ? `<label class="pick"${tip(picked ? "Deselect" : "Select, to group or copy several")}><input type="checkbox" data-action="select" ${picked ? "checked" : ""} aria-label="Select #${p.number}"></label>` : ""}
       <span class="state tone-${st}"${tip(sl)}>${icon(si)}</span>
@@ -98,20 +101,20 @@ export function prRow(p: PR, ctx: RowCtx): string {
       </div>
     </div>
     <div class="cell" data-label="Review">
-      ${badge(rv.tone, rv.icon, rv.label)}
+      ${later ? loading : badge(rv.tone, rv.icon, rv.label)}
       <div class="people">${people.slice(0, 6).join("")}${people.length > 6 ? `<span class="more">+${people.length - 6}</span>` : ""}</div>
     </div>
     <button class="cell ci-cell" data-label="CI" data-action="toggle" aria-expanded="${open}"${tip(open ? "Hide checks" : "Show checks")}>
-      ${badge(cv.tone, cv.icon, cv.label)}
+      ${later ? loading : badge(cv.tone, cv.icon, cv.label)}
       <div class="counts">${ciCounts}</div>
     </button>
     <div class="cell talk" data-label="Conversation">
-      <div${tip("Comments, review comments included")}>${icon("comment")}${plural(p.comments, "comment")}</div>
-      <div>${threads}</div>
+      ${later ? loading : `<div${tip("Comments, review comments included")}>${icon("comment")}${plural(p.comments, "comment")}</div>
+      <div>${threads}</div>`}
     </div>
     <div class="cell next" data-label="Next step">
-      ${badge(step.tone, step.icon, step.label, STEPS[step.key]?.help)}
-      ${p.state === "open" ? `<div class="muted small sub">${icon(mv.icon, `tone-${mv.tone}`)}${esc(mv.label)}${p.merge.autoMerge ? " · auto-merge" : ""}</div>` : ""}
+      ${later ? loading : badge(step.tone, step.icon, step.label, STEPS[step.key]?.help)}
+      ${p.state === "open" && !later ? `<div class="muted small sub">${icon(mv.icon, `tone-${mv.tone}`)}${esc(mv.label)}${p.merge.autoMerge ? " · auto-merge" : ""}</div>` : ""}
     </div>
     <div class="row-actions">
       <button class="icon-btn" data-action="menu"${ctx.group ? ` data-group="${esc(ctx.group.id)}"` : ""}${tip("Open, copy and group", true)} aria-haspopup="menu">${icon("more")}</button>

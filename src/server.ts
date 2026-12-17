@@ -5,7 +5,7 @@
 import index from "./web/index.html";
 import { accountSource, GitHubError, listAccounts, rest, restAll, type Account } from "./github";
 import { mcpHandler } from "./mcp";
-import { byRefs, pullRequests, REF, type PrResult, type PrState, type Who } from "./prs";
+import { detailsFor, detailStatus, pullRequests, REF, refOfPr, withDetails, type PrResult, type PrState, type Who } from "./prs";
 import { createGroup, deleteGroup, groups, hostsFile, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
 
 const PORT = Number(Bun.env.PORT ?? 4280);
@@ -58,7 +58,8 @@ const forgetPrs = () => {
 
 const accounts = (fresh = false) => cached<Account[]>("accounts", 5 * 60_000, fresh, listAccounts);
 
-async function loadPrs(state: PrState, who: Who, fresh = false) {
+// A list: the PRs' own fields, from one cheap search (about a second), cached 20 s.
+async function lightPrs(state: PrState, who: Who, fresh = false) {
   return cached<PrResult & { fetchedAt: string }>(
     `prs:${state}:${who}`,
     20_000,
@@ -72,18 +73,40 @@ async function loadPrs(state: PrState, who: Who, fresh = false) {
   );
 }
 
-// Pull requests by reference, read with the repository's own account first, then the others.
-async function prsByRefs(refs: string[], fresh = false) {
+// A list with whatever details are cached: what the page gets at once. It then asks for
+// the details it's missing, a few PRs at a time, what's on screen first.
+async function listPrs(state: PrState, who: Who, fresh = false) {
+  const r = await lightPrs(state, who, fresh);
+  return { ...r, prs: r.prs.map(withDetails) };
+}
+
+// A list with every PR's details current: for the MCP tools, which answer in one go.
+async function fullPrs(state: PrState, who: Who) {
+  const r = await lightPrs(state, who);
+  const old = r.prs.filter((p) => detailStatus(p) !== "fresh");
+  // Settling and recently updated first, so a partial answer is the useful part.
+  old.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  if (old.length) await detailsFor(old.map(refOfPr), await accountsFor(), 0);
+  return { ...r, prs: r.prs.map(withDetails) };
+}
+
+// Which accounts to read a repository with: the one it's tracked with, then the default
+// account, then the others.
+async function accountsFor() {
   const list = await tracked();
   const logins = (await accounts()).filter((a) => a.ok);
   const active = logins.filter((a) => a.active).map((a) => a.login);
   const others = logins.filter((a) => !a.active).map((a) => a.login);
-  const accountsFor = (repo: string) => {
+  return (repo: string) => {
     const own = list.find((t) => t.repo.toLowerCase() === repo.toLowerCase())?.account;
     return [...new Set([...(own ? [own] : []), ...active, ...others])];
   };
-  const key = `refs:${[...refs].map((r) => r.toLowerCase()).sort().join(",")}`;
-  return cached(key, 20_000, fresh, async () => ({ ...(await byRefs(refs, accountsFor)), fetchedAt: new Date().toISOString() }), true);
+}
+
+// Pull requests by reference, in any state: from the details cache, or fetched.
+async function prsByRefs(refs: string[], fresh = false) {
+  const r = await detailsFor(refs, await accountsFor(), fresh ? 0 : 15_000);
+  return { ...r, fetchedAt: new Date().toISOString() };
 }
 
 // ----------------------------------------------------------------- guards --
@@ -167,7 +190,7 @@ const repoOf = (r: RawRepo) => ({
 
 // /mcp for agents (Claude and others). Local only, like the API. MCP clients send no
 // Origin; a browser always does, so another site's page is refused, and must send JSON.
-const mcp = mcpHandler({ version: VERSION, prs: (state, who) => loadPrs(state, who), byRefs: (refs) => prsByRefs(refs) });
+const mcp = mcpHandler({ version: VERSION, prs: fullPrs, byRefs: (refs) => prsByRefs(refs) });
 async function mcpRoute(req: Request) {
   const host = req.headers.get("host") ?? "";
   if (!(await isLocalHost(host))) return json({ error: "not a local request" }, 403);
@@ -279,7 +302,7 @@ const server = Bun.serve({
         const fresh = url.searchParams.has("fresh");
         const list = await tracked();
         const logins = (await accounts()).filter((a) => a.ok).map((a) => a.login);
-        const result = await loadPrs(state, who, fresh);
+        const result = await listPrs(state, who, fresh);
         return json({ ...result, tracked: list, me: logins });
       }),
     },
@@ -338,5 +361,5 @@ const server = Bun.serve({
 
 console.log(`pr-dashboard ${VERSION} on ${server.url} (tracked repos in ${stateFile})`);
 
-// Warm the views the page opens with, so the first visit doesn't wait on GitHub.
-for (const who of ["mine", "all"] as const) loadPrs("open", who).catch((e) => console.error(`warm-up: ${(e as Error).message}`));
+// Warm the views the page opens with, details included, so the first visit has little to wait for.
+for (const who of ["mine", "all"] as const) fullPrs("open", who).catch((e) => console.error(`warm-up: ${(e as Error).message}`));

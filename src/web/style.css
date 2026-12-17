@@ -552,3 +552,7 @@ dialog.modal.wide { width: min(760px, 94vw); }
 }
 .version { font-size: 11.5px; color: var(--ink-3); text-decoration: none; padding: 2px 10px; font-variant-numeric: tabular-nums; }
 .version:hover { color: var(--accent); }
+
+/* A row whose review, CI and merge state are still on their way. */
+.loading-cell { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; color: var(--ink-3); }
+.loading-cell .spin { width: 10px; height: 10px; border-width: 1.5px; }

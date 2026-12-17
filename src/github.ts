@@ -121,8 +121,26 @@ async function token(login: string): Promise<string> {
   throw new GitHubError(`No token for ${login} any more`, 401);
 }
 
-async function request(login: string, url: string, init: RequestInit = {}, retried = false): Promise<Response> {
-  const res = await fetch(url.startsWith("http") ? url : API + url, {
+// At most this many calls in flight per account: GitHub's secondary rate limits punish
+// bursts of concurrent requests, and lists, groups and agents can all ask at once.
+const PARALLEL = 6;
+// `urgent` calls (a list the page is waiting on) go ahead of queued ones (details).
+const slots = new Map<string, { busy: number; queue: (() => void)[] }>();
+async function slot<T>(login: string, run: () => Promise<T>, urgent = false): Promise<T> {
+  const s = slots.get(login) ?? { busy: 0, queue: [] };
+  slots.set(login, s);
+  if (s.busy >= PARALLEL) await new Promise<void>((go) => (urgent ? s.queue.unshift(go) : s.queue.push(go)));
+  s.busy++;
+  try {
+    return await run();
+  } finally {
+    s.busy--;
+    s.queue.shift()?.();
+  }
+}
+
+async function request(login: string, url: string, init: RequestInit = {}, retried = false, urgent = false): Promise<Response> {
+  const res = await slot(login, async () => fetch(url.startsWith("http") ? url : API + url, {
     ...init,
     headers: {
       Authorization: `Bearer ${await token(login)}`,
@@ -131,11 +149,11 @@ async function request(login: string, url: string, init: RequestInit = {}, retri
       "User-Agent": "pr-dashboard",
       ...init.headers,
     },
-  });
+  }), urgent);
   // A token that has since been refreshed or replaced: read it again once.
   if (res.status === 401 && !retried) {
     tokens.delete(login);
-    return request(login, url, init, true);
+    return request(login, url, init, true, urgent);
   }
   return res;
 }
@@ -178,12 +196,12 @@ export async function restAll<T>(login: string, path: string, max = 2000): Promi
   return [first.items, ...rest.map((r) => r.items)].flat().slice(0, max);
 }
 
-export async function graphql<T>(login: string, query: string, variables: Record<string, unknown>): Promise<T> {
+export async function graphql<T>(login: string, query: string, variables: Record<string, unknown>, urgent = false): Promise<T> {
   const res = await request(login, "/graphql", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ query, variables }),
-  });
+  }, false, urgent);
   if (!res.ok) throw await failure(res, "GraphQL");
   const body = (await res.json()) as { data?: T; errors?: { message: string }[] };
   if (body.errors?.length && !body.data) throw new GitHubError(body.errors.map((e) => e.message).join("; "));

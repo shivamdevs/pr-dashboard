@@ -92,9 +92,11 @@ export function applyFilters(prs: PR[], f: Filters): PR[] {
     if (repos.size && !repos.has(p.repo.toLowerCase())) return false;
     if (authors.size && !authors.has(p.author.login.toLowerCase())) return false;
     if (labels.size && !p.labels.some((l) => labels.has(l.name.toLowerCase()))) return false;
-    if (f.ci && ciKey(ciView(p)) !== f.ci) return false;
-    if (f.review && reviewKey(reviewView(p)) !== f.review) return false;
-    if (f.step.length && !f.step.includes(nextStep(p).key)) return false;
+    // Details still loading: kept for now (shown as loading, and fetched first), then judged.
+    const later = !!p.partial && p.state === "open";
+    if (f.ci && !later && ciKey(ciView(p)) !== f.ci) return false;
+    if (f.review && !later && reviewKey(reviewView(p)) !== f.review) return false;
+    if (f.step.length && !later && !f.step.includes(nextStep(p).key)) return false;
     if (f.age && !ageOk(p, f.age)) return false;
     if (!words.length) return true;
     const hay = [p.title, `#${p.number}`, p.repo, p.head, p.base, p.author.login, ...p.labels.map((l) => l.name)].join(" ").toLowerCase();
