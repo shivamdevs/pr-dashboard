@@ -19,7 +19,7 @@ brew install shivamdevs/tap/pr-dashboard
 brew services start pr-dashboard
 ```
 
-This installs Bun if needed, and two commands: `pr-dashboard` runs the server, and `pr-dashboard-mcp` is the
+This installs Bun (Homebrew's `bun`) if needed, and two commands: `pr-dashboard` runs the server, and `pr-dashboard-mcp` is the
 stdio bridge for [MCP clients](#use-it-from-claude-and-other-agents-mcp). `brew upgrade` moves it to new releases.
 
 ### From a clone
