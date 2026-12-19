@@ -18,11 +18,11 @@ class PrDashboard < Formula
   url "${url}"
   sha256 "${sha}"
 
-  depends_on "oven-sh/bun/bun"
+  depends_on "bun"
 
   def install
     libexec.install Dir["*"]
-    bun = formula_opt_bin("oven-sh/bun/bun")/"bun"
+    bun = formula_opt_bin("bun")/"bun"
     (bin/"pr-dashboard").write <<~SH
       #!/bin/sh
       # Serves the dashboard at http://127.0.0.1:\${PORT:-4280}
