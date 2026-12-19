@@ -69,6 +69,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "${{ steps.tag.outputs.tag }}" --verify-tag --generate-notes --title "${{ steps.tag.outputs.tag }}"
 
+      - name: Publish to shivamdevs/homebrew-tap
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          if [ -z "$TAP_DEPLOY_KEY" ]; then
+            echo "::warning::TAP_DEPLOY_KEY isn't set, so shivamdevs/homebrew-tap wasn't updated"
+            exit 0
+          fi
+          scripts/brew-formula.sh "${{ steps.tag.outputs.tag }}" > "$RUNNER_TEMP/pr-dashboard.rb"
+          key="$RUNNER_TEMP/tap_key"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$key"
+          chmod 600 "$key"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone -q --depth 1 git@github.com:shivamdevs/homebrew-tap.git "$RUNNER_TEMP/tap"
+          "$RUNNER_TEMP/tap/scripts/publish.sh" "$RUNNER_TEMP/pr-dashboard.rb" Formula/pr-dashboard.rb "pr-dashboard ${{ steps.tag.outputs.tag }}"
+
   image:
     needs: release
     runs-on: ubuntu-latest
