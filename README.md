@@ -9,8 +9,18 @@ repositories until it ships.
 
 ## Run it
 
-It's a [Bun](https://bun.sh) server with no packages to install. Run it from a clone, as a container, or as a
-background service; it serves http://localhost:4280 in each case.
+It's a [Bun](https://bun.sh) server with no packages to install. Run it with Homebrew, from a clone, as a
+container, or as a background service; it serves http://localhost:4280 in each case.
+
+### With Homebrew
+
+```bash
+brew install shivamdevs/tap/pr-dashboard
+brew services start pr-dashboard
+```
+
+This installs Bun if needed, and two commands: `pr-dashboard` runs the server, and `pr-dashboard-mcp` is the
+stdio bridge for [MCP clients](#use-it-from-claude-and-other-agents-mcp). `brew upgrade` moves it to new releases.
 
 ### From a clone
 
@@ -96,8 +106,9 @@ just the easiest way to have several accounts.
 ### Releasing
 
 **Actions → Release → Run workflow**, then pick `patch`, `minor` or `major`; or push a `v*` tag. The workflow
-checks the build, tags the commit, publishes a GitHub release with generated notes, and pushes the image to
-ghcr.io. The sidebar shows the version that's running.
+checks the build, tags the commit, publishes a GitHub release with generated notes, publishes the formula to
+[shivamdevs/homebrew-tap](https://github.com/shivamdevs/homebrew-tap) (needs the `TAP_DEPLOY_KEY` secret), and
+pushes the image to ghcr.io. The sidebar shows the version that's running.
 
 ## Using it
 
