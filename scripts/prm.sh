@@ -57,7 +57,7 @@ allow_host() {
 # folder; a repo address must be one of alm's checkouts.
 same_source() {
   local dir
-  dir=$(alm serve ls --json | jq -r --arg n "$NAME" '.[] | select(.name == $n) | .dir')
+  dir=$(alm serve ls -a --json | jq -r --arg n "$NAME" '.[] | select(.name == $n) | .dir')
   [ -n "$dir" ] || return 1
   if local_source; then [ "$dir" = "$(cd "$SOURCE" && pwd -P)" ]
   else case "$dir" in "$HOME/.local/share/alm/serve/"*) return 0 ;; *) return 1 ;; esac
