@@ -243,14 +243,15 @@ async function writeClipboard(text: string): Promise<boolean> {
 // ---------------------------------------------------------------- dialogs --
 
 // A dialog for anything that removes something: says what goes, waits for a click.
-export function confirmAction(o: { title: string; body: string; action: string; iconName?: string }): Promise<boolean> {
+// `ready` puts the focus on the action, so Enter confirms; otherwise Cancel has it.
+export function confirmAction(o: { title: string; body: string; action: string; iconName?: string; ready?: boolean }): Promise<boolean> {
   const d = el<HTMLDialogElement>("confirm");
   el("confirm-title").textContent = o.title;
   el("confirm-body").textContent = o.body;
   el("confirm-ok").innerHTML = `${icon(o.iconName ?? "trash")}${esc(o.action)}`;
   d.returnValue = "";
   d.showModal();
-  el("confirm-cancel").focus();
+  el(o.ready ? "confirm-ok" : "confirm-cancel").focus();
   return new Promise((resolve) => d.addEventListener("close", () => resolve(d.returnValue === "ok"), { once: true }));
 }
 

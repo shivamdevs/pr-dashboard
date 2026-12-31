@@ -76,10 +76,12 @@ async function lightPrs(state: PrState, who: Who, fresh = false) {
 }
 
 // A list with whatever details are cached: what the page gets at once. It then asks for
-// the details it's missing, a few PRs at a time, what's on screen first.
+// the details it's missing or that are out of date, a few PRs at a time, what's on screen
+// first. On a refresh, an open PR's details older than a minute count as out of date:
+// resolving a thread or dismissing a review doesn't change the PR's updatedAt.
 async function listPrs(state: PrState, who: Who, fresh = false) {
   const r = await lightPrs(state, who, fresh);
-  return { ...r, prs: r.prs.map(withDetails) };
+  return { ...r, prs: r.prs.map((p) => withDetails(p, fresh ? 60_000 : undefined)) };
 }
 
 // A list with every PR's details current: for the MCP tools, which answer in one go.
@@ -89,7 +91,7 @@ async function fullPrs(state: PrState, who: Who) {
   // Settling and recently updated first, so a partial answer is the useful part.
   old.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   if (old.length) await detailsFor(old.map(refOfPr), await accountsFor(), 0);
-  return { ...r, prs: r.prs.map(withDetails) };
+  return { ...r, prs: r.prs.map((p) => withDetails(p)) };
 }
 
 // Which accounts to read a repository with: the one it's tracked with, then the default
