@@ -109,7 +109,7 @@ just the easiest way to have several accounts.
 **Actions → Release → Run workflow**, then pick `patch`, `minor` or `major`; or push a `v*` tag. The workflow
 checks the build, tags the commit, publishes a GitHub release with generated notes, publishes the formula to
 [shivamdevs/homebrew-tap](https://github.com/shivamdevs/homebrew-tap) (needs the `TAP_DEPLOY_KEY` secret), and
-pushes the image to ghcr.io. The sidebar shows the version that's running.
+pushes the image to ghcr.io. The Display menu (top right) shows the version that's running.
 
 ## Using it
 
