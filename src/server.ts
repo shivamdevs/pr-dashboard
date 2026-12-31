@@ -5,6 +5,7 @@
 import index from "./web/index.html";
 import { accountSource, GitHubError, listAccounts, rest, restAll, type Account } from "./github";
 import { mcpHandler } from "./mcp";
+import { running } from "./running";
 import { detailsFor, detailStatus, knownPrs, pullRequests, REF, refOfPr, withDetails, type PrResult, type PrState, type Who } from "./prs";
 import { changeNeeds, createGroup, deleteGroup, groups, hostsFile, needs, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
 import { dependents, GROUP_SORTS, linkPrs, sameRef, useLinks, type Links, type PR } from "./web/model";
@@ -242,6 +243,8 @@ const server = Bun.serve({
     "/repos": index,
 
     // For `prm status`: answers without touching gh or GitHub.
+    // alm's previews and servers on this machine, by repository and branch.
+    "/api/running": { GET: api(async () => json(await running())) },
     "/api/health": { GET: api(async () => json({ ok: true, pid: process.pid, version: VERSION, accounts: accountSource() })) },
 
     "/api/accounts": {
