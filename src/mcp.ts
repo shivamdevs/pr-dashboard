@@ -2,13 +2,19 @@
 // requests and manage groups: Streamable HTTP at /mcp, answering each JSON-RPC message
 // with plain JSON (no event stream, no sessions). src/mcp-stdio.ts bridges it to stdio.
 import type { PrResult, PrState, PullRequest, Who } from "./prs";
-import { createGroup, deleteGroup, groups, tracked, updateGroup, type Group } from "./store";
-import { ciView, groupStats, isBot, needsYou, nextStep, parseRefs, refOf, reviewView, suggestGroups, type PR } from "./web/model";
+import { createGroup, deleteGroup, groups, needs, tracked, updateGroup, type Group } from "./store";
+import {
+  ciView, dependencies, GROUP_SORTS, groupSort, groupStats, isBot, mergeOrder, neededBy, needsYou, nextStep, parseRefs, refOf, reviewView,
+  sameRef, suggestGroups, type PR,
+} from "./web/model";
 
 export type McpDeps = {
   version: string;
   prs: (state: PrState, who: Who) => Promise<PrResult>;
   byRefs: (refs: string[]) => Promise<{ prs: PullRequest[]; missing: { ref: string; message: string }[] }>;
+  /** Work out what depends on what again, after reading PRs. */
+  relink: () => Promise<unknown>;
+  setNeeds: (pr: string, patch: { add?: string[]; remove?: string[] }) => Promise<unknown>;
 };
 
 type Json = Record<string, any>;
@@ -29,7 +35,9 @@ const INSTRUCTIONS = `pr-dashboard tracks the user's GitHub pull requests across
 that uses it, the docs PR). Use list_pull_requests to find PRs, suggest_groups for likely groups,
 and the group tools to keep groups up to date. Pull requests are written owner/repo#number or as
 GitHub URLs. A group's progress is merged PRs out of those still meant to land (closed ones don't
-count). Groups can be archived when done; delete_group can't be undone, so prefer archiving.`;
+count). A PR can depend on others: the one its branch is stacked on (found by itself) and ones set
+with set_dependencies, in any repository; until they merge, its next step is to merge them first.
+Groups can be archived when done; delete_group can't be undone, so prefer archiving.`;
 
 // ------------------------------------------------------------- shaping --
 
@@ -55,12 +63,23 @@ function prLine(p: PullRequest, groupsOf?: Map<string, string[]>) {
     labels: p.labels.map((l) => l.name),
     updated_at: p.updatedAt,
     ...(p.mergedAt ? { merged_at: p.mergedAt } : {}),
+    ...(dependencies(pr).length
+      ? { depends_on: dependencies(pr).map((d) => ({ ref: d.ref, state: d.pr?.state ?? "unknown", why: d.stacked ? "stacked on its branch" : "set by hand" })) }
+      : {}),
+    ...(neededBy(pr).length ? { needed_by: neededBy(pr) } : {}),
     ...(groupsOf ? { groups: groupsOf.get(refOf(pr).toLowerCase()) ?? [] } : {}),
   };
 }
 
 async function groupView(g: Group, ctx: Ctx, detail: boolean) {
-  const found = g.prs.length ? await ctx.byRefs(g.prs) : { prs: [], missing: [] };
+  const inside = new Set(g.prs.map((r) => r.toLowerCase()));
+  // What its PRs depend on may be outside the group: read those too, for whether they merged.
+  const outside = (await needs()).filter((x) => inside.has(x.pr.toLowerCase()) && !inside.has(x.on.toLowerCase())).map((x) => x.on);
+  const [found] = await Promise.all([
+    g.prs.length ? ctx.byRefs(g.prs) : { prs: [], missing: [] },
+    outside.length ? ctx.byRefs(outside) : undefined,
+  ]);
+  await ctx.relink();
   const byRef = new Map(found.prs.map((p) => [`${p.repo}#${p.number}`.toLowerCase(), p]));
   const stats = groupStats(g, (ref) => byRef.get(ref.toLowerCase()) as unknown as PR | undefined, false);
   const open = stats.prs.filter((p) => p.state === "open");
@@ -76,6 +95,8 @@ async function groupView(g: Group, ctx: Ctx, detail: boolean) {
     repositories: stats.repos,
     ...(detail
       ? {
+          merge_order: mergeOrder(open).map(refOf),
+          shown_by: groupSort(g, stats.prs),
           pull_requests: stats.prs.map((p) => prLine(p as unknown as PullRequest)),
           not_found: found.missing.map((m) => ({ ref: m.ref, why: m.message })),
           created_at: g.createdAt,
@@ -144,7 +165,7 @@ const TOOLS: Tool[] = [
   {
     name: "get_group",
     title: "Get a group",
-    description: "One group in full: every pull request with its state, review, CI and next step, and references that couldn't be found.",
+    description: "One group in full: every pull request (in the group's custom order) with its state, review, CI, next step and what it depends on, the order to merge the open ones in, and references that couldn't be found.",
     inputSchema: { type: "object", properties: { group: GROUP }, required: ["group"] },
     annotations: { readOnlyHint: true, openWorldHint: true },
     run: async (a, ctx) => groupView(await findGroup(a.group), ctx, true),
@@ -196,8 +217,8 @@ const TOOLS: Tool[] = [
   },
   {
     name: "update_group",
-    title: "Rename, describe or archive a group",
-    description: "Changes a group's name or description, or archives it (archived: true) or brings it back (archived: false).",
+    title: "Rename, describe, reorder or archive a group",
+    description: "Changes a group's name or description, the order of its pull requests or how its page sorts them, or archives it (archived: true) or brings it back (archived: false).",
     inputSchema: {
       type: "object",
       properties: {
@@ -205,17 +226,56 @@ const TOOLS: Tool[] = [
         name: { type: "string", description: "New name." },
         description: { type: "string", description: "New description (empty clears it)." },
         archived: { type: "boolean", description: "true to archive, false to bring it back." },
+        order: { ...PRS, description: "The group's custom order: its pull requests, first to last. Any left out follow, in the order they had. Also makes the page show the custom order, unless sort says otherwise." },
+        sort: { type: "string", enum: GROUP_SORTS, description: "How the group's page orders its pull requests. merge: dependencies first. custom: the custom order." },
       },
       required: ["group"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     run: async (a, ctx) => {
       if (a.archived !== undefined && typeof a.archived !== "boolean") throw new ToolError("archived must be true or false.");
-      const patch = { name: str(a.name, "name", 120), description: str(a.description, "description", 2000), archived: a.archived as boolean | undefined };
+      const patch = { name: str(a.name, "name", 120), description: str(a.description, "description", 2000), archived: a.archived as boolean | undefined, order: undefined as string[] | undefined, sort: a.sort as string | undefined };
+      if (patch.sort !== undefined && !GROUP_SORTS.includes(patch.sort)) throw new ToolError(`sort is one of ${GROUP_SORTS.join(", ")}.`);
+      const target = await findGroup(a.group);
+      if (a.order !== undefined) {
+        patch.order = refs(a.order, "order");
+        const strangers = patch.order.filter((r) => !target.prs.some((x) => sameRef(x, r)));
+        if (strangers.length) throw new ToolError(`order: not in this group: ${strangers.join(", ")}. Add them with add_to_group first.`);
+        patch.sort ??= "custom";
+      }
       if (patch.name === "") throw new ToolError("name can't be empty.");
-      if (patch.name === undefined && patch.description === undefined && patch.archived === undefined) throw new ToolError("Nothing to change: give name, description or archived.");
-      const g = await updateGroup((await findGroup(a.group)).id, patch);
+      if (patch.name === undefined && patch.description === undefined && patch.archived === undefined && patch.sort === undefined) throw new ToolError("Nothing to change: give name, description, archived, order or sort.");
+      const g = await updateGroup(target.id, patch);
       return groupView(g!, ctx, false);
+    },
+  },
+  {
+    name: "set_dependencies",
+    title: "Set what a pull request depends on",
+    description:
+      "Sets which pull requests must merge before this one, in any repository; replaces the ones set before (an empty list clears them). The one its branch is stacked on is found by itself: leave it out. Changes only the dashboard, not GitHub.",
+    inputSchema: {
+      type: "object",
+      properties: { pull_request: { type: "string", description: "The pull request that has to wait, as owner/repo#number or its URL." }, depends_on: { ...PRS, description: "The pull requests it waits for, as owner/repo#number or URLs. Empty to clear." } },
+      required: ["pull_request", "depends_on"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    run: async (a, ctx) => {
+      const [pr, ...more] = refs(a.pull_request, "pull_request");
+      if (!pr || more.length) throw new ToolError("pull_request: give one pull request.");
+      if (a.depends_on === undefined) throw new ToolError("depends_on is required (empty to clear).");
+      const on = refs(a.depends_on, "depends_on");
+      const found = await ctx.byRefs([pr, ...on]);
+      const unread = found.missing.filter((m) => !sameRef(m.ref, pr));
+      if (unread.length) throw new ToolError(`depends_on: couldn't read ${unread.map((m) => `${m.ref} (${m.message})`).join(", ")}.`);
+      const had = (await needs()).filter((x) => sameRef(x.pr, pr)).map((x) => x.on);
+      try {
+        await ctx.setNeeds(pr, { add: on, remove: had.filter((r) => !on.some((x) => sameRef(x, r))) });
+      } catch (e) {
+        throw new ToolError((e as Error).message);
+      }
+      const p = found.prs.find((x) => sameRef(refOf(asPr(x)), pr));
+      return p ? prLine(p) : { ref: pr, depends_on: on };
     },
   },
   {
@@ -256,6 +316,7 @@ const TOOLS: Tool[] = [
       if (!["mine", "all"].includes(who)) throw new ToolError("who is mine or all.");
       const limit = Math.min(Math.max(Number(a.limit) || 50, 1), 200);
       const result = await ctx.prs(state, who);
+      await ctx.relink();
       const groupsOf = new Map<string, string[]>();
       for (const g of await groups()) {
         if (g.archived) continue;
@@ -290,6 +351,7 @@ const TOOLS: Tool[] = [
     run: async (a, ctx) => {
       const who = a.who === "all" ? "all" : "mine";
       const result = await ctx.prs("open", who);
+      await ctx.relink();
       const grouped = new Set((await groups()).flatMap((g) => g.prs.map((r) => r.toLowerCase())));
       const suggestions = suggestGroups(result.prs as unknown as PR[], grouped);
       return {

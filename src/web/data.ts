@@ -6,7 +6,7 @@
 // (review, CI, threads, merge state) come after, a few PRs a request, what's on screen
 // first, and each batch is drawn as it lands.
 import { api } from "./lib";
-import { refOf, type Account, type Group, type PR, type Tracked } from "./model";
+import { linkPrs, refOf, useLinks, type Account, type Group, type Links, type Need, type PR, type Tracked } from "./model";
 
 export type ListKey = `${"open" | "merged" | "closed"}:${"mine" | "all"}`;
 export type ListEntry = {
@@ -25,6 +25,8 @@ export const store = {
   tracked: [] as Tracked[],
   me: [] as string[],
   groups: [] as Group[],
+  /** Dependencies added by hand; stacks are read from the PRs' branches. */
+  needs: [] as Need[],
   groupsLoaded: false,
   lists: new Map<ListKey, ListEntry>(),
   /** PRs looked up by reference (lowercase owner/repo#n), for groups. */
@@ -37,7 +39,9 @@ export const store = {
 // start a load).
 let draw = () => {};
 let queued = false;
+let links: Links | null = null; // what depends on what, worked out again after a change
 function changed() {
+  links = null;
   if (queued) return;
   queued = true;
   queueMicrotask(() => {
@@ -73,6 +77,7 @@ export function list(key: ListKey): ListEntry {
     if (snap?.me?.length && !store.me.length) store.me = snap.me;
     if (snap?.tracked && !store.tracked.length) store.tracked = snap.tracked;
     store.lists.set(key, e);
+    links = null;
   }
   return e;
 }
@@ -235,13 +240,16 @@ export function prById(id: string | undefined): PR | undefined {
 {
   const snap = readSnap<Group[]>("snap:groups");
   if (snap) store.groups = snap;
+  store.needs = readSnap<Need[]>("snap:needs") ?? [];
   const refs = readSnap<PR[]>("snap:refs");
   for (const p of refs ?? []) store.refs.set(refOf(p).toLowerCase(), p);
 }
 
 export async function loadGroups() {
   try {
-    setGroups((await api("/api/groups")).groups);
+    const r = await api("/api/groups");
+    setGroups(r.groups);
+    setNeeds(r.needs);
   } catch (e) {
     console.error(e);
   }
@@ -252,6 +260,27 @@ function setGroups(groups: Group[]) {
   writeSnap("snap:groups", groups);
   changed();
 }
+
+function setNeeds(needs: Need[]) {
+  store.needs = needs;
+  writeSnap("snap:needs", needs);
+  changed();
+  loadRefs(needs.map((n) => n.on)); // so a PR can say whether what it needs has merged
+}
+export async function patchNeeds(pr: string, patch: { add?: string[]; remove?: string[] }) {
+  setNeeds((await api("/api/needs", { method: "PATCH", body: { pr, ...patch } })).needs);
+}
+useLinks(() => {
+  if (links) return links;
+  const known = new Map<string, PR>();
+  const all = [...store.refs.values(), ...[...store.lists.values()].flatMap((e) => e.prs)];
+  for (const p of all) {
+    const k = refOf(p).toLowerCase();
+    const had = known.get(k);
+    if (!had || p.updatedAt >= had.updatedAt) known.set(k, p);
+  }
+  return (links = linkPrs(known.values(), store.needs));
+});
 
 export const groupById = (id: string) => store.groups.find((g) => g.id === id);
 export const groupsOf = (p: PR) => {
@@ -264,7 +293,7 @@ export async function createGroup(name: string, description: string, prs: string
   setGroups(r.groups);
   return r.group;
 }
-export async function patchGroup(id: string, patch: Partial<Pick<Group, "name" | "description" | "archived">> & { add?: string[]; remove?: string[] }) {
+export async function patchGroup(id: string, patch: Partial<Pick<Group, "name" | "description" | "archived" | "sort">> & { add?: string[]; remove?: string[]; order?: string[] }) {
   const r = await api(`/api/groups/${encodeURIComponent(id)}`, { method: "PATCH", body: patch });
   setGroups(r.groups);
   return r.group as Group;
@@ -317,5 +346,5 @@ export async function loadAccounts() {
 // A list already loading is left to finish: starting again would throw its answer away.
 export function refreshAll() {
   for (const [key, e] of store.lists) if (!e.loading) loadList(key, true);
-  loadGroups().then(() => loadRefs(store.groups.flatMap((g) => g.prs)));
+  loadGroups().then(() => loadRefs([...store.groups.flatMap((g) => g.prs), ...store.needs.map((x) => x.on)]));
 }

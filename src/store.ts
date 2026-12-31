@@ -16,8 +16,13 @@ export type Group = {
   createdAt: string;
   updatedAt: string;
   archived: boolean;
+  /** How its page orders the PRs; "custom" is the order of `prs`. Unset: the page picks. */
+  sort?: string;
 };
-type State = { version: 1; tracked: Tracked[]; groups?: Group[] };
+// `pr` should merge after `on` (both owner/repo#number), whatever groups they're in.
+// Stacks aren't kept here: they show in the PRs' branches.
+export type Need = { pr: string; on: string };
+type State = { version: 1; tracked: Tracked[]; groups?: Group[]; needs?: Need[] };
 
 const dir = Bun.env.PRDASH_HOME ?? join(Bun.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "pr-dashboard");
 const file = join(dir, "state.json");
@@ -102,7 +107,12 @@ export async function createGroup(g: { name: string; description?: string; prs?:
   return group;
 }
 
-export type GroupPatch = { name?: string; description?: string; archived?: boolean; add?: string[]; remove?: string[] };
+export type GroupPatch = {
+  name?: string; description?: string; archived?: boolean; add?: string[]; remove?: string[];
+  /** The group's PRs in a new order; any left out follow, as they were. */
+  order?: string[];
+  sort?: string;
+};
 
 export async function updateGroup(id: string, patch: GroupPatch): Promise<Group | null> {
   const s = await load();
@@ -111,13 +121,18 @@ export async function updateGroup(id: string, patch: GroupPatch): Promise<Group 
   if (at < 0) return null;
   const g = list[at];
   const drop = new Set((patch.remove ?? []).map((r) => r.toLowerCase()));
+  const all = uniqueRefs([...g.prs, ...(patch.add ?? [])]).filter((r) => !drop.has(r.toLowerCase()));
+  const first = uniqueRefs(patch.order ?? []).flatMap((r) => all.find((x) => same(x, r)) ?? []);
+  const { sort, ...content } = patch;
   const next: Group = {
     ...g,
     name: patch.name ?? g.name,
     description: patch.description ?? g.description,
     archived: patch.archived ?? g.archived,
-    prs: uniqueRefs([...g.prs, ...(patch.add ?? [])]).filter((r) => !drop.has(r.toLowerCase())),
-    updatedAt: new Date().toISOString(),
+    prs: uniqueRefs([...first, ...all]),
+    ...(sort ? { sort } : {}),
+    // Looking at it another way doesn't count as changing it.
+    updatedAt: Object.values(content).some((v) => v !== undefined) ? new Date().toISOString() : g.updatedAt,
   };
   await save({ ...s, groups: list.with(at, next) });
   return next;
@@ -129,4 +144,21 @@ export async function deleteGroup(id: string): Promise<boolean> {
   if (!list.some((g) => g.id === id)) return false;
   await save({ ...s, groups: list.filter((g) => g.id !== id) });
   return true;
+}
+
+// ---------------------------------------------------------- dependencies --
+
+export async function needs(): Promise<Need[]> {
+  return (await load()).needs ?? [];
+}
+
+export async function changeNeeds(pr: string, patch: { add?: string[]; remove?: string[] }): Promise<Need[]> {
+  const s = await load();
+  const drop = new Set((patch.remove ?? []).map((r) => r.toLowerCase()));
+  const list = (s.needs ?? []).filter((n) => !(same(n.pr, pr) && drop.has(n.on.toLowerCase())));
+  for (const on of uniqueRefs(patch.add ?? [])) {
+    if (!same(on, pr) && !list.some((n) => same(n.pr, pr) && same(n.on, on))) list.push({ pr, on });
+  }
+  await save({ ...s, needs: list });
+  return list;
 }
