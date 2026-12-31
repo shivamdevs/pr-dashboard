@@ -1,14 +1,30 @@
 // /groups and /groups/:id: pull requests grouped by the change they're for, often
 // across repositories, with how far each change has got.
 import { groupById, list, loadRefs, prByRef, showing, store, want } from "../data";
+import { SORTS, sortOptions } from "../filters";
 import { addPrsDialog, deleteGroupFlow, editGroupDialog, newGroupDialog, removeFromGroup, setArchived } from "../groupui";
-import { ago, badge, copy, el, esc, help, icon, n, on, plural, tip, setHtml } from "../lib";
-import { groupStats, nextStep, refOf, STEPS, suggestGroups, type Group, type PR } from "../model";
+import { ago, badge, copy, el, esc, help, icon, n, on, plural, tip, toast, setHtml } from "../lib";
+import { groupStats, nextStep, refOf, refUrl, STEPS, suggestGroups, type Group, type PR } from "../model";
+import { current } from "../router";
 import { checklist, prRow, stackIndex } from "../rows";
 
 const groupUrl = (g: Group) => `/groups/${encodeURIComponent(g.id)}`;
 const stats = (g: Group) => groupStats(g, prByRef, store.refsLoading > 0);
 let showArchived = false;
+// How PRs on a group's page are ordered: one choice for every group, kept in the browser.
+const SORT_KEY = "group:sort";
+const sortKey = () => {
+  const k = localStorage.getItem(SORT_KEY) ?? "";
+  return Object.hasOwn(SORTS, k) ? k : "attention";
+};
+// A group's open PRs, then its merged and closed ones, in the order the page shows them.
+function ordered(prs: PR[]) {
+  const sorted = [...prs].sort(SORTS[sortKey()].compare);
+  const done = sorted.filter((p) => p.state !== "open");
+  // "Needs attention" says nothing about finished PRs: the latest to finish goes first.
+  if (sortKey() === "attention") done.sort((a, b) => (b.mergedAt ?? b.closedAt ?? "").localeCompare(a.mergedAt ?? a.closedAt ?? ""));
+  return { open: sorted.filter((p) => p.state === "open"), done };
+}
 const dismissed = new Set<string>(JSON.parse(localStorage.getItem("dismissed-suggestions") ?? "[]"));
 
 function progress(s: ReturnType<typeof stats>, total: number) {
@@ -99,9 +115,7 @@ export const groupPage = {
     showing(g.prs);
     loadRefs(g.prs);
     const s = stats(g);
-    const order = (a: PR, b: PR) => nextStep(a).rank - nextStep(b).rank || a.repo.localeCompare(b.repo);
-    const open = s.prs.filter((p) => p.state === "open").sort(order);
-    const done = s.prs.filter((p) => p.state !== "open").sort((a, b) => (b.mergedAt ?? b.closedAt ?? "").localeCompare(a.mergedAt ?? a.closedAt ?? ""));
+    const { open, done } = ordered(s.prs);
     const stacks = stackIndex(s.prs);
     const left = Map.groupBy(open, (p) => nextStep(p).key);
     const loading = store.refsLoading > 0;
@@ -111,6 +125,7 @@ export const groupPage = {
         <p class="sub">${g.description ? esc(g.description) : `<button class="link" data-action="edit-group" data-id="${esc(g.id)}">Add a description</button>`}</p></div>
         <div class="actions">
           <button class="btn primary" data-action="add-prs" data-id="${esc(g.id)}">${icon("plus")}Add pull requests</button>
+          <button class="btn icon-only" data-action="copy-urls" data-id="${esc(g.id)}"${tip("Copy the PR URLs as a bullet list", true)}>${icon("link")}</button>
           <button class="btn icon-only" data-action="copy-checklist" data-id="${esc(g.id)}"${tip("Copy as a Markdown checklist (merged ones ticked)", true)}>${icon("checklist")}</button>
           <button class="btn icon-only" data-action="edit-group" data-id="${esc(g.id)}"${tip("Rename or describe", true)}>${icon("edit")}</button>
           <button class="btn icon-only" data-action="archive-group" data-id="${esc(g.id)}"${tip(g.archived ? "Make active again" : "Archive: keep it, out of the way", true)}>${icon(g.archived ? "unarchive" : "archive")}</button>
@@ -147,6 +162,8 @@ export const groupPage = {
           <button class="btn primary" data-action="add-prs" data-id="${esc(g.id)}">${icon("plus")}Add pull requests</button></div>` : ""}
       ${!s.prs.length && s.missing.length && loading ? `<div class="empty"><span class="spin"></span>Loading the group's pull requests…</div>` : ""}
 
+      ${s.prs.length > 1 ? `<div class="group-tools"><label class="select"${tip("Sort within each section")}>${icon("sort")}
+        <select id="group-sort" aria-label="Sort">${sortOptions(sortKey())}</select></label></div>` : ""}
       ${section("Open", "open", open, g, stacks)}
       ${section("Merged and closed", "merged", done, g, stacks)}
       <p class="muted small foot">Created ${ago(g.createdAt)} · changed ${ago(g.updatedAt)}</p>`);
@@ -191,6 +208,22 @@ on("copy-checklist", (t) => {
   if (!g) return;
   const prs = g.prs.map(prByRef).filter(Boolean) as PR[];
   copy(`**${g.name}**\n\n${checklist(prs)}`, "checklist");
+});
+// Every PR in the group, in the order shown; ones that couldn't be loaded go last.
+on("copy-urls", (t) => {
+  const g = byId(t);
+  if (!g) return;
+  if (!g.prs.length) return toast("This group has no pull requests yet");
+  const { prs, missing } = stats(g);
+  const { open, done } = ordered(prs);
+  copy([...[...open, ...done].map((p) => p.url), ...missing.map(refUrl)].map((u) => `- ${u}`).join("\n"), plural(g.prs.length, "PR URL"));
+});
+document.addEventListener("change", (ev) => {
+  const t = ev.target as HTMLSelectElement;
+  if (t.id !== "group-sort") return;
+  localStorage.setItem(SORT_KEY, t.value);
+  groupPage.update(current().id);
+  el("group-sort")?.focus();
 });
 on("show-archived", () => {
   showArchived = !showArchived;

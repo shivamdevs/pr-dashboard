@@ -133,7 +133,8 @@ Each view has its own address, so a reload or a shared link opens the same thing
 - **Groups** follow one change across repositories, like an API PR, the web PR that uses it and the docs PR.
   Add PRs with **Add to group** in a row's **⋯** menu, by ticking several rows (the box before each title) and
   using the bar that appears, or by pasting links on the group's page; merged and closed PRs can be added too.
-  A group shows how many have merged, what each open PR needs next, and copies as a Markdown checklist.
+  A group shows how many have merged, what each open PR needs next, and copies as a bullet list of PR URLs
+  or as a Markdown checklist with titles. Its PRs can be sorted the same ways as the list.
   **Suggested** groups come from open PRs in different repositories that share a branch name or a ticket key
   like `ABC-123`. Groups can be archived, or deleted after a confirmation (with Undo). They're kept in the
   same `state.json` as the tracked repositories.

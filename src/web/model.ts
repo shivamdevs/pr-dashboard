@@ -125,6 +125,7 @@ export const needsYou = (p: PR) => p.state === "open" && YOURS.has(nextStep(p).k
 // ------------------------------------------------------------- references --
 
 export const refOf = (p: PR) => `${p.repo}#${p.number}`;
+export const refUrl = (ref: string) => `https://github.com/${ref.replace("#", "/pull/")}`;
 export const sameRef = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 // owner/repo#123, a GitHub pull request URL, or one per line / comma.
