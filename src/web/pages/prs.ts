@@ -1,7 +1,7 @@
 // /prs: the pull requests in the tracked repositories, filtered, sorted and grouped.
 import { groupsOf, list, showing, store, want, type ListKey } from "../data";
 import {
-  activeChips, AGE, applyFilters, CI, filterCount, fromQuery, NO_FILTERS, QUICK, REVIEW, savedQuery, saveFilters, toQuery, type Filters,
+  activeChips, AGE, applyFilters, CI, DEFAULTS, filterCount, fromQuery, NO_FILTERS, QUICK, REVIEW, savedQuery, saveFilters, SORTS, sortOptions, toQuery, type Filters,
 } from "../filters";
 import { avatar, el, esc, help, icon, n, on, plural, tip, setHtml } from "../lib";
 import { nextStep, refOf, STEPS, type PR } from "../model";
@@ -52,8 +52,7 @@ export const prsPage = {
             </select></label>
           <label class="select"${tip("Sort within each section")}>${icon("sort")}
             <select id="sort" aria-label="Sort">
-              <option value="attention">Needs attention</option><option value="updated">Recently updated</option>
-              <option value="created">Newest</option><option value="number">Number</option><option value="size">Largest</option>
+              ${sortOptions(DEFAULTS.sort)}
             </select></label>
         </div>
       </div>
@@ -121,16 +120,8 @@ function renderTiles(f: Filters, base: PR[]) {
       .join(""));
 }
 
-const SORTS: Record<string, (a: PR, b: PR) => number> = {
-  attention: (a, b) => nextStep(a).rank - nextStep(b).rank || b.updatedAt.localeCompare(a.updatedAt),
-  updated: (a, b) => b.updatedAt.localeCompare(a.updatedAt),
-  created: (a, b) => b.createdAt.localeCompare(a.createdAt),
-  number: (a, b) => a.repo.localeCompare(b.repo) || b.number - a.number,
-  size: (a, b) => b.additions + b.deletions - (a.additions + a.deletions),
-};
-
 function sections(f: Filters, prs: PR[]): { key: string; title: string; iconName: string; href?: string; tone?: string; items: PR[] }[] {
-  const sorted = [...prs].sort(SORTS[f.sort] ?? SORTS.attention);
+  const sorted = [...prs].sort((SORTS[f.sort] ?? SORTS.attention).compare);
   if (f.by === "none") return [{ key: "all", title: "All", iconName: "stack", items: sorted }];
   if (f.by === "step") {
     const by = Map.groupBy(sorted, (p) => nextStep(p).key);
