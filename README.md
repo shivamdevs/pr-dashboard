@@ -109,7 +109,7 @@ just the easiest way to have several accounts.
 **Actions → Release → Run workflow**, then pick `patch`, `minor` or `major`; or push a `v*` tag. The workflow
 checks the build, tags the commit, publishes a GitHub release with generated notes, publishes the formula to
 [shivamdevs/homebrew-tap](https://github.com/shivamdevs/homebrew-tap) (needs the `TAP_DEPLOY_KEY` secret), and
-pushes the image to ghcr.io. The sidebar shows the version that's running.
+pushes the image to ghcr.io. The Display menu (top right) shows the version that's running.
 
 ## Using it
 
@@ -117,48 +117,47 @@ Each view has its own address, so a reload or a shared link opens the same thing
 
 | Path | What it shows |
 | --- | --- |
-| `/` | **Overview**: what needs you, reviews you're asked for, what's waiting on others, merged this week, where your PRs stand by next step, groups in progress, and each repository at a glance. Every number links to the list behind it. |
-| `/prs?…` | **Pull requests**, with the filters in the address. |
-| `/groups` | **Groups**, plus suggested groups. |
-| `/groups/<id>` | One group: progress, what's left, and its pull requests. |
+| `/` | **Overview**: how many PRs need you, are ready to merge, wait on others, and merged in the last four weeks; the one PR to do next and what it unblocks; your groups and what each needs; the rest of your to-do list; and what happened this week. |
+| `/prs?…` | **Pull requests**: a table with views, filters and sorting in the address. |
+| `/groups` | **Groups**, archived ones folded away, plus suggested groups. |
+| `/groups/<id>` | One group's PRs in merge order, or in your own order. |
 | `/repos` | The tracked **repositories**, which account reads each, adding and removing them. |
 
-- **Pull requests**: **Mine** lists those opened by any of your signed-in accounts; **Everyone** lists all of
-  them. **Filters** hides drafts or bots, and narrows by CI, review, last update, next step, repository, author
-  and label. The filters in force show as chips you can remove one by one. The list can be grouped by
-  repository, group or next step, and sorted by **Needs attention** (blocked first: conflicts and failing CI,
-  then requested changes, open threads, and so on), last update, age, number or size. The tiles count what's
-  shown and narrow the list when clicked.
-- **Filters persist**: they live in the address, and the last ones used are saved in the browser, so `/prs`
-  opens as you left it. Hiding drafts or bots applies to the overview too.
-- **Groups** follow one change across repositories, like an API PR, the web PR that uses it and the docs PR.
-  Add PRs with **Add to group** in a row's **⋯** menu, by ticking several rows (the box before each title) and
-  using the bar that appears, or by pasting links on the group's page; merged and closed PRs can be added too.
-  A group shows how many have merged, what each open PR needs next, and copies as a bullet list of PR URLs
-  or as a Markdown checklist with titles. Its PRs can be sorted the same ways as the list,
-  by **Merge order** (what a PR depends on comes first; the default when any depend on each other), or by
-  **Custom order**: drag rows by their handle, use the arrow keys on it, or **Move** in the **⋯** menu.
-  **Suggested** groups come from open PRs in different repositories that share a branch name or a ticket key
-  like `ABC-123`. Groups can be archived, or deleted after a confirmation (with Undo). They're kept in the
-  same `state.json` as the tracked repositories.
+Add `?pr=owner/repo#1` to the table or a group and the PR opens beside the list, with its next step, review,
+checks, threads, branch, what it depends on and what needs it, and any alm preview or server running its branch
+on this Mac.
+
+- **Header**: says what it's doing while it loads ("Updating your pull requests", "Checking CI and reviews"),
+  when it last updated, or what didn't load. Click it to update from GitHub. **Go to** (⌘K) finds any PR,
+  group or page. **Display** shows or hides drafts and bots everywhere, picks a light, dark or system theme,
+  and lists your gh accounts and the version.
+- **Pull requests**: **All**, **Needs you**, **Ready**, **Waiting** and **Drafts**, each with its count; **Mine**
+  or **Everyone**; open, merged or closed; filters by repository, group and author; search; and sorting by any
+  column. Tick rows (or press Space) to copy their URLs, add them to a group, or remove them from a group they
+  share.
+- **Groups** follow one change across repositories, like an API PR, the web PR that uses it and the docs PR. A
+  group lists its PRs in **Merge order** (what others depend on comes first) or **Custom** order: drag a row by
+  its handle, or press ↑ ↓ on the handle, or ⌥↑ ⌥↓ on a row. Each row says what it needs next and which PR to
+  merge next. **Copy URLs** copies a bullet list of PR links. **Add PR** takes a search or a pasted link. The ✕
+  on a row, the ✕ beside a group's name on an open PR, or ⌫ removes a PR from the group. The **⋯** menu renames,
+  describes, archives or deletes it (after a confirmation). **Suggested** groups come from open PRs in
+  different repositories that share a branch name or a ticket key like `ABC-123`. Groups live in the same
+  `state.json` as the tracked repositories.
 - **Dependencies**: a PR can depend on others that have to merge first. A stack is found by itself (a PR based on
   another PR's branch; shared branches like `main`, `dev` or `release/…` don't count). Add others, in any
-  repository, with **Depends on…** in a row's **⋯** menu. The row shows what it needs (`on #12`, `needs web#40`),
-  whether that has merged, and what needs it. A PR that's ready but still waits for another says **Merge #12
-  first** instead of **Merge it**, and doesn't count as needing you. Circles are refused, and a dependency closed
+  repository, with **Add** under **Depends on** on an open PR, or `d`. A PR that's ready but still waits for
+  another says **Merge #12 first** and doesn't count as needing you. Circles are refused, and a dependency closed
   without merging no longer holds a PR up.
-- Titles, numbers, branches, authors, reviewers, labels and stacked parents link to GitHub. The **⋯** on a row
-  opens the PR, its files, checks or commits, and copies its link, a Markdown link, `owner/repo#number`, the
-  branch name or a `gh pr checkout` command. Where the browser can't write the clipboard (an app's built-in
-  browser), the text comes up selected for ⌘C.
-- Click a pull request's CI, or the arrow at the end of its row, for its checks, reviews, links and copy buttons.
-  Only the latest run of each check counts: older runs on the same commit (re-runs, cancelled duplicates) are
-  left out, so a check that failed and then passed shows as passing.
-- Icons carry tooltips, and the **?** next to a heading or number explains it.
-- Below 1000 px wide (e.g. a side pane) the sidebar folds to icons; the arrow at its foot folds it at any width.
-  When the list is narrow, each row's status sits under its title.
-- Keys: `/` searches, `r` refreshes, `g` then `o`, `p`, `g` or `r` opens the overview, pull requests, groups or
-  repositories. The page refreshes itself every two minutes while it's open.
+- Every change to groups and dependencies says what it did, with **Undo**.
+- Only the latest run of each check counts: older runs on the same commit (re-runs, cancelled duplicates) are
+  left out, so a check that failed and then passed shows as passing. A run whose only bad checks were cancelled
+  says **Re-run cancelled checks**.
+- **Keys** (`?` lists them): `1`–`4` switch page, `/` filters (then ↓ into the list), `r` updates, ↑ ↓ or `j` `k`
+  move, `Home` `End` jump, `↵` opens a PR beside the list (and again opens it on GitHub), `o` opens it on
+  GitHub, Space or `x` selects, ⇧↑ ⇧↓ select more, ⌘A selects all, `c` copies the link (or the selected ones),
+  `g` adds to a group, `d` adds a dependency, ⌫ removes from the group, ⌥↑ ⌥↓ move within a group, and `Esc`
+  steps back. The page updates itself every two minutes while it's in front.
+- Where the browser can't write the clipboard (an app's built-in browser), the text comes up selected for ⌘C.
 
 ## Use it from Claude and other agents (MCP)
 
@@ -227,9 +226,11 @@ it. Anything that can reach it can change your groups, but nothing it offers cha
   browser can't read or change anything through it.
 - The tracked repositories, the groups and the dependencies you add are kept in `~/.config/pr-dashboard/state.json` (`$PRDASH_HOME`
   moves it).
-- `src/web/` is the page: plain TypeScript and CSS, bundled by Bun, with no dependencies. `app.ts` is the shell
-  and router; `pages/` holds one module per view; `data.ts` loads and caches; `filters.ts` reads and writes the
-  list's filters; `rows.ts` draws a pull request; `groupui.ts` has the group dialogs. `model.ts` (what each PR's
-  state means, group progress, suggestions) is shared with the server.
+- `src/web/` is the page: plain TypeScript and CSS, bundled by Bun, with no dependencies. `app.ts` draws every
+  view, holds the keys and the **Go to** palette, and makes each change with its Undo; `data.ts` loads and
+  caches; `picker.ts` is the **Add repositories** dialog. `model.ts` (what each PR's state means, dependencies,
+  group progress, suggestions) is shared with the server.
+- `src/running.ts` finds alm previews and servers on this machine and the branch each runs, for **Running on
+  this Mac** on an open PR. Without alm (in Docker, say) it finds none.
 - `src/mcp.ts` is the MCP server at `/mcp` (JSON-RPC over HTTP, plain JSON answers, no sessions);
   `src/mcp-stdio.ts` bridges it to stdio.

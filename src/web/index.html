@@ -3,24 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Pull requests</title>
+    <meta name="color-scheme" content="light dark" />
+    <title>PR dashboard</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='4' cy='3.5' r='2' fill='none' stroke='%237C3AED' stroke-width='1.5'/><circle cx='4' cy='12.5' r='2' fill='none' stroke='%237C3AED' stroke-width='1.5'/><circle cx='12' cy='12.5' r='2' fill='none' stroke='%237C3AED' stroke-width='1.5'/><path d='M4 5.5v5M12 10.5V6a2 2 0 0 0-2-2H7' fill='none' stroke='%237C3AED' stroke-width='1.5'/></svg>" />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <div class="app" id="app">
-      <nav class="nav" aria-label="Main">
-        <a class="brand" href="/" id="brand"><span class="brand-mark"><i data-icon="open"></i></span><span class="nav-text">PR dashboard</span></a>
-        <div class="nav-links" id="nav-links"></div>
-        <div class="nav-foot">
-          <div class="accounts" id="accounts"></div>
-          <button class="nav-item" data-action="refresh" id="refresh"><i data-icon="refresh"></i><span class="nav-text" id="updated">Refresh</span></button>
-          <button class="nav-item" data-action="compact" id="compact"><i data-icon="back"></i><span class="nav-text">Collapse</span></button>
-          <a class="version nav-text" id="version" href="https://github.com/shivamdevs/pr-dashboard/releases" target="_blank" rel="noreferrer"></a>
-        </div>
-      </nav>
-      <main class="main" id="page"></main>
-    </div>
+    <div id="app"></div>
+    <div id="toasts" role="status" aria-live="polite"></div>
+    <dialog id="palette" aria-label="Go to"></dialog>
 
     <dialog id="picker">
       <form method="dialog" class="picker">
@@ -64,8 +55,6 @@
         </footer>
       </form>
     </dialog>
-
-    <dialog id="modal" class="modal"></dialog>
 
     <script type="module" src="./app.ts"></script>
   </body>
