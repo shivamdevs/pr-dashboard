@@ -163,7 +163,7 @@ on this Mac.
 ## Use it from Claude and other agents (MCP)
 
 The dashboard is an [MCP](https://modelcontextprotocol.io) server, so Claude (or any MCP client) can read your
-pull requests and keep your groups up to date: "group the notification PRs across rekori and opencontroller",
+pull requests and keep your groups up to date: "group the notification PRs across the api and web repos",
 "what's left in the Core group?", "archive the groups that shipped".
 
 | Tool | What it does |
