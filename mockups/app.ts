@@ -1,5 +1,5 @@
 // The overhaul, second round: one app from the pages picked in the first.
-//   /              every group as a merge line, with its next action
+//   /              the overview, in two designs to choose from: Focus and Board
 //   /prs           the table: views, filters, bulk actions
 //   /groups        the groups, and /groups/<id> one group's merge order
 // A PR opens beside whichever list it was clicked in (?pr=owner/repo#1).
@@ -17,23 +17,34 @@ const $$ = (q: string) => [...document.querySelectorAll<HTMLElement>(q)];
 const saved = (k: string, d: string) => localStorage.getItem(`mock-${k}`) ?? d;
 const S = {
   mine: [] as PR[], all: [] as PR[], refs: [] as PR[], groups: [] as Group[], needs: [] as Need[], tracked: [] as Tracked[], me: [] as string[], running: [] as Running[],
-  merged: null as number | null, at: "", error: "", ready: false, busy: 0, allLoaded: false, mode: "live" as Mode,
-  sort: "attention", dir: 1, picked: new Set<string>(), menu: "", drafts: saved("drafts", "1") === "1", bots: saved("bots", "0") === "1", archived: false, drag: "",
+  at: "", error: "", ready: false, jobs: new Map<number, string>(), warn: "", mergedPrs: null as PR[] | null, cursor: "", anchor: "", allLoaded: false, mode: "live" as Mode,
+  sort: "attention", dir: 1, picked: new Set<string>(), open: new Set<string>(), menu: "", drafts: saved("drafts", "1") === "1", bots: saved("bots", "0") === "1", archived: false, drag: "",
 };
 let links: Links = { of: new Map(), neededBy: new Map() };
 useLinks(() => links);
 
 // ------------------------------------------------------------------- data --
 
-const get = async (path: string) => {
-  S.busy++; busy();
+let job = 0;
+// Every request says what it is for; the header shows it while it runs.
+const get = async (path: string, doing: string) => {
+  const id = ++job; S.jobs.set(id, doing); status();
   try {
     const r = await fetch(path), body = await r.json();
     if (!r.ok) throw new Error(body.error ?? r.statusText);
     return body;
-  } finally { S.busy--; busy(); }
+  } finally { S.jobs.delete(id); status(); }
 };
-const busy = () => $("#busy")?.classList.toggle("on", S.busy > 0);
+const statusFace = () => {
+  const jobs = [...new Set(S.jobs.values())], loading = S.mode === "loading" ? "Loading your pull requests" : "";
+  if (S.mode === "down") return { cls: "bad", i: icon("conflict"), t: "Can't reach the dashboard", tip: "Click to try again" };
+  if (loading || jobs.length) return { cls: "on", i: "<i class='spin'></i>", t: loading || jobs[0], tip: jobs.length > 1 ? `${jobs.join("\n")}` : "Reading from GitHub" };
+  if (S.mode === "partial") return { cls: "bad", i: icon("conflict"), t: "2 repositories didn't load", tip: "Click to try again" };
+  if (S.error || S.warn) return { cls: "bad", i: icon("conflict"), t: S.error ? "Can't reach the dashboard" : S.warn, tip: "Click to try again" };
+  return { cls: "", i: icon("refresh"), t: S.at ? `Updated ${ago(S.at)}` : "Update", tip: "Update now  r" };
+};
+const status = () => { const el = $("#status"); if (!el) return; const f = statusFace(); el.className = `status ${f.cls}`; el.dataset.tip = f.tip; el.setAttribute("aria-label", f.t); el.innerHTML = `${f.i}<span class="lbl">${esc(f.t)}</span>`; };
+setInterval(status, 30_000);
 let known = new Map<string, PR>();
 const relink = () => {
   known = new Map();
@@ -43,25 +54,27 @@ const relink = () => {
 const find = (ref: string) => known.get(ref.toLowerCase());
 const refsUrl = (refs: string[]) => `/api/prs/refs?refs=${encodeURIComponent(refs.join(","))}`;
 // Lists first; review, CI and merge state for the ones still missing them follow.
-async function fill(prs: PR[]) {
+async function fill(prs: PR[], whose: string) {
   const left = prs.filter((p) => p.partial).map(refOf);
   for (let i = 0; i < left.length; i += 40) {
-    const got = (await get(refsUrl(left.slice(i, i + 40)))).prs as PR[];
+    const got = (await get(refsUrl(left.slice(i, i + 40)), `Checking CI and reviews on ${whose} PRs${left.length > 40 ? `, ${i} of ${left.length}` : ""}`)).prs as PR[];
     S.refs = [...S.refs.filter((p) => !got.some((x) => sameRef(refOf(x), refOf(p)))), ...got];
     relink(); render();
   }
 }
-async function load() {
+const failed = (what: string) => () => { S.warn = `Couldn't load ${what}`; status(); };
+const fillAll = () => fill(S.all.map(live), "everyone's").catch(failed("CI and reviews"));
+async function load(now = false) {
   try {
-    const [open, g] = await Promise.all([get("/api/prs?state=open&who=mine"), get("/api/groups")]);
-    Object.assign(S, { mine: open.prs, tracked: open.tracked, me: open.me, at: open.fetchedAt, groups: g.groups, needs: g.needs ?? [], error: "", ready: true });
+    const [open, g] = await Promise.all([get(`/api/prs?state=open&who=mine${now ? "&fresh=1" : ""}`, S.at ? "Updating your pull requests" : "Loading your pull requests"), get("/api/groups", "Loading groups")]);
+    Object.assign(S, { mine: open.prs, tracked: open.tracked, me: open.me, at: open.fetchedAt, groups: g.groups, needs: g.needs ?? [], error: "", warn: "", ready: true });
     relink(); render();
     const refs = [...new Set(S.groups.filter((x) => !x.archived).flatMap((x) => x.prs))].filter((r) => !find(r));
-    if (refs.length) { S.refs = (await get(refsUrl(refs))).prs; relink(); render(); }
-    fill(S.mine);
-    get("/api/prs?state=merged&who=mine").then((r) => { S.merged = r.prs.filter((p: PR) => Date.now() - +new Date(p.mergedAt!) < 7 * 864e5).length; render(); }).catch(() => {});
-    get("/api/running").then((r) => { S.running = r; render(); }).catch(() => {});
-    get("/api/prs?state=open&who=all").then((r) => { S.all = r.prs; S.allLoaded = true; relink(); render(); if (route().q.get("who") === "all") fill(S.all); }).catch(() => {});
+    if (refs.length) { S.refs = (await get(refsUrl(refs), "Loading PRs in your groups")).prs; relink(); render(); }
+    fill(S.mine, "your").catch(failed("CI and reviews"));
+    get("/api/prs?state=merged&who=mine", "Loading what you merged").then((r) => { S.mergedPrs = r.prs; render(); }).catch(failed("merged PRs"));
+    get("/api/running", "Finding previews on this Mac").then((r) => { S.running = r; render(); }).catch(failed("previews"));
+    get("/api/prs?state=open&who=all", "Loading everyone's pull requests").then((r) => { S.all = r.prs; S.allLoaded = true; relink(); render(); if (route().q.get("who") === "all") fillAll(); }).catch(failed("everyone's PRs"));
   } catch (e) { S.error = (e as Error).message; S.ready = true; render(); }
 }
 const live = (p: PR) => find(refOf(p)) ?? p;
@@ -128,7 +141,7 @@ const prUrl = (p: PR) => {
   const g = groupsOf(p)[0];
   return g ? groupUrl(g, p) : here({ pr: refOf(p) }, "/prs");
 };
-const go = (to: string, replace = false) => { history[replace ? "replaceState" : "pushState"](null, "", to); S.menu = ""; render(); if (route().q.get("who") === "all") fill(S.all.map(live)); };
+const go = (to: string, replace = false) => { history[replace ? "replaceState" : "pushState"](null, "", to); S.menu = ""; render(); if (route().q.get("who") === "all") fillAll(); };
 
 // ----------------------------------------------------------------- pieces --
 
@@ -166,14 +179,13 @@ const nextRef = (prs: PR[]) => prs.find((p) => p.state === "open" && !dependenci
 const also = (prs: PR[], i: number) => dependencies(prs[i]).filter((d) => d.pr?.state === "open" && !(joined(prs, i) && sameRef(d.ref, refOf(prs[i - 1]))));
 const node = (p: PR) => `<span class="node ${p.state === "merged" ? "merged" : step(p).tone}">${icon(p.state === "open" ? step(p).icon : p.state)}</span>`;
 
-const train = (g: Group) => { const prs = inOrder(g); return `<div class="train">${prs.map((p, i) => a(groupUrl(g, p), `${node(p)}<span class="num">${p.number}</span>`, `car ${joined(prs, i) ? "linked" : ""} ${p.state}`, `${tip(`${p.title}\n${step(p).label}`)}`)).join("")}</div>`; };
-
 const line = (g: Group) => {
   const prs = inOrder(g), first = nextRef(prs), mine = S.mode === "clear" ? undefined : prs.filter(yours).sort(byImpact)[0];
   return `<ol class="line">${prs.map((p, i) => `<li class="${joined(prs, i) ? "linked" : ""} ${p.state} ${S.drag === refOf(p) ? "drag" : ""}" data-ref="${esc(refOf(p))}">
     ${node(p)}${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}
     ${also(prs, i).length ? `<span class="after"${tip(`Merges after ${also(prs, i).map((d) => shortRef(d.ref, p.repo)).join(", ")}`)}>${icon("needs")}${esc(shortRef(also(prs, i)[0].ref, p.repo))}</span>` : ""}
     ${p === first && p !== mine ? `<span class="next">Next</span>` : ""}${ref(p)}${p === mine ? `<span class="step">${act(p)}</span>` : chip(p)}
+    <button class="icon-btn drop" data-do="drop" data-id="${esc(g.id)}" data-text="${esc(refOf(p))}"${tip("Remove from this group  ⌫")}>${icon("x")}</button>
     <button class="icon-btn grip" data-do="grip" data-text="${esc(refOf(p))}"${tip("Drag to reorder, or press ↑ ↓")}>${icon("grip")}</button></li>`).join("")}</ol>`;
 };
 const orderSeg = (g: Group) => `<div class="seg" role="group" aria-label="Order">${[["merge", "Merge order"], ["custom", "Custom"]].map(([k, l]) => `<button data-do="order" data-id="${esc(g.id)}" data-text="${k}" class="${(g.sort === "custom" ? "custom" : "merge") === k ? "on" : ""}" aria-pressed="${(g.sort === "custom" ? "custom" : "merge") === k}">${l}</button>`).join("")}</div>`;
@@ -204,7 +216,7 @@ function detail(p: PR) {
     : s.key === "conflicts" ? `Clashes with ${p.base}.` : s.key === "request" ? "Needs a review and nobody has been asked." : s.key === "ci" || s.key === "running" ? ciText(p)
     : s.key === "threads" ? "Reviewers are waiting for an answer." : s.key === "asked" ? `${p.author.login} asked for your review.` : "";
   return `<article class="detail">
-    <header><div class="crumb">${out(p.url, `${ref(p)}${icon("external")}`, "quiet")}${groupsOf(p).map((g) => a(groupUrl(g, p), `${icon("group")}<span class="t">${esc(short(g))}</span>`, "quiet")).join("")}<span class="spacer"></span>
+    <header><div class="crumb">${out(p.url, `${ref(p)}${icon("external")}`, "quiet")}${groupsOf(p).map((g) => a(groupUrl(g, p), `${icon("group")}<span class="t">${esc(short(g))}</span>`, "quiet") + `<button class="icon-btn in" data-do="drop" data-id="${esc(g.id)}" data-text="${esc(refOf(p))}"${tip(`Remove from ${short(g)}`)}>${icon("x")}</button>`).join("")}<span class="spacer"></span>
       <button class="icon-btn" data-do="copy" data-text="${esc(p.url)}"${tip("Copy link  c")}>${icon("link")}</button><button class="icon-btn" data-do="togroup" data-id="${esc(refOf(p))}"${tip("Add to a group  g")}>${icon("group")}</button>${a(here({ pr: "" }), icon("x"), "icon-btn", tip("Close  Esc"))}</div>
       <h1>${title(p)}</h1><div class="meta">${isMine(p) ? "" : `<span>${esc(p.author.login)}</span>`}${size(p)}<span>${plural(p.files, "file")}</span><span>updated ${ago(p.updatedAt)}</span></div></header>
     <section class="do">${node(p)}<div><b>${esc(s.label)}</b><span>${esc(why)}</span></div>${act(p)}</section>
@@ -250,9 +262,9 @@ function table(prs: PR[]) {
   const all = route().q.get("who") === "all", on = prs.length > 0 && prs.every((p) => S.picked.has(refOf(p)));
   if (all && !S.allLoaded) return skeleton();
   if (!prs.length) return empty("check", "Nothing here", list("repo").length + list("in").length + list("by").length || route().q.get("q") ? `<button class="btn" data-do="clearall">Clear filters</button>` : "");
-  return `<table><thead><tr><th class="ck"><input type="checkbox" data-do="pickall" aria-label="Select all" ${on ? "checked" : ""}></th>${COLS.map(([k, l]) => `<th class="c-${k}" aria-sort="${S.sort === k ? (S.dir > 0 ? "ascending" : "descending") : "none"}"><button data-do="sort" data-text="${k}">${l}${S.sort === k ? icon("down", S.dir > 0 ? "" : "flip") : ""}</button></th>`).join("")}</tr></thead><tbody>${prs.map((p) => {
+  return `<table role="grid" aria-multiselectable="true"><thead><tr><th class="ck"><input type="checkbox" data-do="pickall" aria-label="Select all" ${on ? "checked" : ""}></th>${COLS.map(([k, l]) => `<th class="c-${k}" aria-sort="${S.sort === k ? (S.dir > 0 ? "ascending" : "descending") : "none"}"><button data-do="sort" data-text="${k}">${l}${S.sort === k ? icon("down", S.dir > 0 ? "" : "flip") : ""}</button></th>`).join("")}</tr></thead><tbody>${prs.map((p) => {
     const g = groupsOf(p)[0], c = ci(p), rv = reviewView(p), k = esc(refOf(p)), n = p.ci.counts;
-    return `<tr data-ref="${k}" class="${S.picked.has(refOf(p)) ? "on" : ""}"><td class="ck"><input type="checkbox" data-do="pick" data-text="${k}" aria-label="Select ${k}" ${S.picked.has(refOf(p)) ? "checked" : ""}></td>
+    return `<tr data-ref="${k}" tabindex="${(S.cursor ? S.cursor === refOf(p) : p === prs[0]) ? 0 : -1}" aria-selected="${S.picked.has(refOf(p))}" class="${S.picked.has(refOf(p)) ? "on" : ""}"><td class="ck"><input type="checkbox" data-do="pick" data-text="${k}" aria-label="Select ${k}" ${S.picked.has(refOf(p)) ? "checked" : ""}></td>
       <td class="c-title"><div>${isMine(p) ? "" : who(p.author.avatar, p.author.login)}${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}${ref(p)}</div></td><td class="c-attention"><div>${chip(p)}${frees(p)}</div></td><td class="c-review"><div>${mark(rv)}${people(p)}</div></td><td class="c-ci"><div>${mark(c, `${c.label}: ${ciText(p)}`)}${p.ci.total ? `<span class="num">${p.ci.total - n.skip}/${p.ci.total}</span>` : ""}</div></td>
       <td class="c-group">${g ? a(groupUrl(g), `<span class="t">${esc(short(g))}</span>`, "quiet") : ""}</td><td class="c-size">${size(p)}</td><td class="num c-updated">${age(p.updatedAt)}</td></tr>`;
   }).join("")}</tbody></table>`;
@@ -262,18 +274,54 @@ function prsPage(sel?: PR) {
   const prs = rows(), v = route().q.get("view") ?? "";
   if (sel) return beside(`<h1>${VIEWS.find((x) => x[0] === v)?.[1] === "All" ? "Pull requests" : VIEWS.find((x) => x[0] === v)?.[1]}</h1><span class="num">${prs.length}</span><span class="spacer"></span>${a(here({ pr: "" }), `${icon("back")}Table`, "btn small", tip("Back to the table  Esc", false))}`, prs, sel);
   return `<div class="wide"><div class="bar-row"><div class="tabs">${VIEWS.map(([k, l, f]) => a(here({ view: k }), `${l}<span class="num">${base().filter(f).length}</span>`, k === v ? "on" : "")).join("")}</div></div>
-    <div class="bar-row">${seg("who", [["", "Mine"], ["all", "Everyone"]])}${FILTERS.filter(([k]) => k !== "by" || route().q.get("who") === "all").map(([k, l, f]) => picks(k, l, f, base())).join("")}<span class="spacer"></span><label class="search">${icon("search")}<input id="q" type="search" placeholder="Filter" value="${esc(route().q.get("q") ?? "")}" aria-label="Filter pull requests"><kbd>/</kbd></label></div>${table(prs)}</div>`;
+    <div class="bar-row">${seg("who", [["", "Mine"], ["all", "Everyone"]])}${FILTERS.filter(([k]) => k !== "by" || route().q.get("who") === "all").map(([k, l, f]) => picks(k, l, f, base())).join("")}<span class="spacer"></span><label class="search">${icon("search")}<input id="q" type="search" placeholder="Filter" value="${esc(route().q.get("q") ?? "")}" aria-label="Filter pull requests"><kbd>/</kbd></label><button class="icon-btn" data-do="keys"${tip("↑ ↓  move\nSpace  select\nShift ↑ ↓  select more\n↵  open\n?  all shortcuts")}>${icon("terminal")}</button></div>${table(prs)}</div>`;
 }
 
 // --------------------------------------------------------- overview, others --
 
-function overview() {
-  const p = own(), n = p.filter(needsYou).length, rq = asked(), solo = p.filter((x) => !groupsOf(x).length).sort(byImpact), gs = [...active()].sort((x, y) => stats(y).needYou - stats(x).needYou || y.updatedAt.localeCompare(x.updatedAt));
-  const fig = (to: string, label: string, v: string | number, i: string, tone: string) => a(to, `<span class="mark ${tone}">${icon(i)}</span><b>${v}</b><span>${label}</span>`, "fig");
-  return `<div class="wide"><div class="figs">${fig(here({ view: "you" }, "/prs"), "need you", n, "bolt", n ? "serious" : "neutral")}${fig(here({ view: "ready" }, "/prs"), "ready to merge", p.filter((x) => step(x).key === "ready").length, "check", "good")}${fig(here({ view: "waiting" }, "/prs"), "waiting", p.filter((x) => WAITING.includes(step(x).key)).length, "hourglass", "warning")}${fig(here({ view: "you" }, "/prs"), "reviews asked of you", S.allLoaded ? rq.length : "…", "eye", rq.length ? "serious" : "neutral")}<span class="fig"><span class="mark merged">${icon("merged")}</span><b>${S.merged ?? "…"}</b><span>merged this week</span></span></div>
-    ${rq.length ? `<section class="change"><header><h2>Reviews asked of you</h2></header>${rq.map((x) => row(x, false)).join("")}</section>` : ""}
-    ${gs.map((g) => { const next = S.mode === "clear" ? undefined : stats(g).prs.filter(yours).sort(byImpact)[0], st = stats(g).status; return `<section class="change"><header>${a(groupUrl(g), `<h2>${esc(short(g))}</h2>`, "name")}<span class="grow"><span class="t sub">${esc(about(g))}</span></span>${bar(g)}${next ? `<span class="todo">${a(groupUrl(g, next), ref(next), "quiet")}${act(next)}</span>` : `<span class="step ${st.tone}">${icon(st.icon)}<span>${esc(st.label)}</span></span>`}</header>${train(g)}</section>`; }).join("") || empty("group", "No groups yet", `<button class="btn primary" data-do="newgroup">${icon("plus")}New group</button>`)}
-    ${solo.length ? `<section class="change"><header><h2>Not in a group</h2></header>${solo.map((x) => row(x, false)).join("")}</section>` : ""}</div>`;
+const OVERVIEWS: [string, string][] = [["focus", "Focus"], ["board", "Board"]];
+const overview = () => (saved("overview", "focus") === "board" ? boardPage() : focusPage());
+const DAY = 864e5, dayOf = (t: number) => new Date(t).toLocaleDateString("en-CA");
+const nice = (t: number) => new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+// Four weeks of merges, one column a day.
+function merges() {
+  if (!S.mergedPrs) return `<div class="skel"><b></b></div>`;
+  const by = new Map<string, number>(), now = Date.now(), days = Array.from({ length: 28 }, (_, i) => now - (27 - i) * DAY);
+  for (const p of S.mergedPrs) { const d = dayOf(+new Date(p.mergedAt!)); by.set(d, (by.get(d) ?? 0) + 1); }
+  const n = days.map((d) => by.get(dayOf(d)) ?? 0), max = Math.max(1, ...n), total = n.reduce((x, y) => x + y, 0), top = n.indexOf(max);
+  return `<p class="sub"><b>${total}</b> in 4 weeks</p><div class="cols" role="img" aria-label="${esc(`Merged per day: ${days.map((d, i) => (n[i] ? `${nice(d)} ${n[i]}` : "")).filter(Boolean).join(", ") || "none"}`)}">${n.map((v, i) => `<span${tip(`${nice(days[i])}: ${v ? `${v} merged` : "none"}`, false)}>${i === top && total ? `<em>${v}</em>` : ""}<i style="height:${v ? Math.max(4, (v / max) * 56) : 0}px"></i></span>`).join("")}</div><div class="axis"><span>${nice(days[0])}</span><span>Today</span></div>`;
+}
+const adds = (p: PR) => ["ci", "threads", "changes"].includes(step(p).key) ? `<span class="tone ${step(p).tone}">${esc(step(p).label)}</span>` : "";
+const place = (p: PR) => `${ref(p)}${groupsOf(p)[0] ? `<span class="sub">${esc(short(groupsOf(p)[0]))}</span>` : ""}`;
+const whyNow = (p: PR) => { const n = unblocks(p); return n ? `${plural(n, "PR")} ${n === 1 ? "is" : "are"} waiting on this` : step(p).key === "ready" ? "Approved and passing" : step(p).key === "ci" ? ciText(p) : ""; };
+// One thing to do now, then the rest in the order that frees the most.
+function focusPage() {
+  const todo = S.mode === "clear" ? [] : [...own().filter(needsYou), ...asked()].sort(byImpact), [now, ...rest] = todo, still = own().filter((p) => WAITING.includes(step(p).key));
+  const on = [["after", "on another PR"], ["review", "on a review"], ["running", "on CI"], ["blocked", "blocked by a rule"], ["checking", "on GitHub"]].map(([k, l]) => [still.filter((p) => step(p).key === k).length, l] as const).filter((x) => x[0]);
+  const up = S.running.filter((x) => x.state === "running");
+  return `<div class="wide ov focus"><div class="lead">
+      ${now ? `<section class="now" data-ref="${esc(refOf(now))}"><span class="eyebrow">Do this now</span><h1>${a(prUrl(now), title(now))}</h1><p>${place(now)}${adds(now)}</p><div class="tools">${act(now)}${whyNow(now) ? `<span class="sub">${esc(whyNow(now))}</span>` : ""}</div></section>` : `<section class="now calm">${icon("check")}<h1>Nothing needs you</h1><p class="sub">${still.length ? `${plural(still.length, "PR")} moving without you.` : "No open work is waiting."}</p></section>`}
+      ${rest.length ? `<h2>Then <span class="num">${rest.length}</span></h2><ol class="then">${rest.map((p) => `<li data-ref="${esc(refOf(p))}">${node(p)}<span class="two">${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}<span class="under">${place(p)}${["ci", "threads"].includes(step(p).key) ? adds(p) : ""}</span></span>${frees(p)}${act(p).replace("btn primary", "btn")}</li>`).join("")}</ol>` : ""}
+    </div><aside>
+      ${still.length ? `<section><h2>${a(here({ view: "waiting" }, "/prs"), "Waiting", "quiet")}<span class="num">${still.length}</span></h2><ul class="facts-list">${on.map(([n, l]) => `<li><b class="num">${n}</b>${l}</li>`).join("")}</ul></section>` : ""}
+      <section><h2>${a("/groups", "Groups", "quiet")}</h2>${active().map((g) => a(groupUrl(g), `<span class="t">${esc(short(g))}</span>${bar(g)}`, "prog-row")).join("") || `<button class="btn small" data-do="newgroup">${icon("plus")}New group</button>`}</section>
+      <section><h2>Merged</h2>${merges()}</section>
+      ${up.length ? `<section><h2>Running on this Mac<span class="num">${up.length}</span></h2>${up.slice(0, 5).map((x) => out(x.url, `<span class="mark good">${icon("dot")}</span><span class="t">${esc(x.name)}</span>`, "prog-row")).join("")}${up.length > 5 ? `<p class="sub">${up.length - 5} more</p>` : ""}</section>` : ""}
+    </aside></div>`;
+}
+// Every open PR by the stage it is at, left to right towards merged.
+const STAGES: [string, string, string, string[]][] = [["draft", "Drafts", "Not ready for anyone yet", ["draft"]], ["fix", "Fix", "Conflicts, failing CI, answers owed", ["conflicts", "ci", "changes", "threads", "behind"]], ["review", "Review", "Needs a review, or has one coming", ["asked", "request", "review"]], ["waiting", "Waiting", "On CI, a rule or another PR", ["running", "blocked", "checking", "after", "loading"]], ["ready", "Ready", "Approved and passing", ["ready"]]];
+function boardPage() {
+  const all = [...own(), ...asked()], week = (S.mergedPrs ?? []).filter((p) => Date.now() - +new Date(p.mergedAt!) < 14 * DAY).sort((x, y) => y.mergedAt!.localeCompare(x.mergedAt!));
+  const card = (p: PR) => `<div class="card" data-ref="${esc(refOf(p))}">${a(prUrl(p), `<span class="t2">${title(p)}</span>`, "name")}<span class="under">${ref(p)}${frees(p)}</span>${yours(p) ? adds(p) + act(p).replace("btn primary", step(p).key === "ready" ? "btn primary" : "btn") : `<span class="tone ${step(p).tone}">${esc(step(p).label)}</span>`}</div>`;
+  const pile = (key: string, prs: PR[]) => {
+    const sets = new Map<string, PR[]>();
+    for (const p of [...prs].sort(byImpact)) { const g = groupsOf(p)[0]?.id ?? ""; sets.set(g, [...(sets.get(g) ?? []), p]); }
+    return [...sets].map(([id, list]) => { const g = S.groups.find((x) => x.id === id), k = `${key}:${id}`, open = S.open.has(k), show = open || list.length < 4 ? list : list.slice(0, 2);
+      return `<div class="pile">${g ? a(groupUrl(g), esc(short(g)), "quiet") : `<span class="sub">No group</span>`}${show.map(card).join("")}${list.length > 3 ? `<button class="btn small" data-do="pile" data-text="${esc(k)}">${open ? "Show fewer" : `${list.length - 2} more`}</button>` : ""}</div>`; }).join("");
+  };
+  return `<div class="wide ov board">${STAGES.map(([k, l, why, keys]) => { const prs = all.filter((p) => keys.includes(step(p).key)); return prs.length || k !== "draft" ? `<section><h2><span${tip(why, false)}>${l}</span><span class="num">${prs.length}</span></h2>${prs.length ? pile(k, prs) : `<p class="none">None</p>`}</section>` : ""; }).join("")}
+    <section class="done"><h2><span${tip("In the last two weeks", false)}>Merged</span><span class="num">${S.mergedPrs ? week.length : "…"}</span></h2>${week.slice(0, 8).map((p) => out(p.url, `<span class="t">${title(p)}</span><span class="under">${ref(p)}<span class="num">${age(p.mergedAt!)}</span></span>`, "card")).join("") || `<p class="none">None</p>`}${week.length > 8 ? `<p class="sub">${week.length - 8} more</p>` : ""}</section></div>`;
 }
 function groupsPage() {
   const tr = (g: Group) => { const s = stats(g), n = g.archived || S.mode === "clear" ? undefined : s.prs.filter(yours).sort(byImpact)[0]; return `<tr data-href="${esc(groupUrl(g))}"><td class="g-name">${a(groupUrl(g), `<span class="t">${esc(short(g))}</span>`, "name")}<span class="t sub">${esc(about(g))}</span></td><td class="g-status">${g.archived ? "" : `<span class="step ${s.status.tone}">${icon(s.status.icon)}<span>${esc(s.status.label)}</span></span>`}</td><td class="g-next">${n ? a(groupUrl(g, n), `<span class="tone ${step(n).tone}">${esc(step(n).label)}</span>${ref(n)}`, "quiet") : ""}</td><td class="prog">${g.archived ? `<span class="num">${plural(g.prs.length, "PR")}</span>` : bar(g)}</td><td class="num g-when">${ago(g.updatedAt)}</td></tr>`; };
@@ -290,22 +338,25 @@ const MODES: [Mode, string][] = [["live", "Your data"], ["loading", "Loading"], 
 const theme = () => saved("theme", "system");
 const paint = () => document.documentElement.classList.toggle("dark", theme() === "dark" || (theme() === "system" && matchMedia("(prefers-color-scheme: dark)").matches));
 const NAV: [string, string, string][] = [["", "home", "Overview"], ["prs", "open", "Pull requests"], ["groups", "group", "Groups"], ["repos", "repo", "Repositories"]];
+const ROWS = ".pane .item, tbody tr[data-ref], .line li, .ov [data-ref]";
 function render() {
-  const r = route(), was = document.activeElement?.id, focus = (document.activeElement as HTMLElement)?.dataset?.do === "grip" ? (document.activeElement as HTMLElement).dataset.text : "", sel = find(r.q.get("pr") ?? ""), g = S.groups.find((x) => x.id === r.id), scroll = $(".pane")?.scrollTop ?? 0, rscroll = $(".right")?.scrollTop ?? 0, key = `${r.page}/${r.id}`, prKey = r.q.get("pr") ?? "";
+  const r = route(), rowed = !!document.activeElement?.closest("tbody"), was = document.activeElement?.id, focus = (document.activeElement as HTMLElement)?.dataset?.do === "grip" ? (document.activeElement as HTMLElement).dataset.text : "", sel = find(r.q.get("pr") ?? ""), g = S.groups.find((x) => x.id === r.id), scroll = $(".pane")?.scrollTop ?? 0, rscroll = $(".right")?.scrollTop ?? 0, key = `${r.page}/${r.id}`, prKey = r.q.get("pr") ?? "";
   if (S.ready && r.page === "groups" && r.id && !g) { history.replaceState(null, "", "/groups"); return render(); }
   const app = $("#app"), same = app.dataset.key === key, n = own().filter(needsYou).length + asked().length;
   const page = blocked() || (r.page === "prs" ? prsPage(sel) : r.page === "repos" ? reposPage() : r.page === "groups" && g ? (sel ? beside(`${a(groupUrl(g), icon("back"), "icon-btn", tip("The whole group  Esc"))}<h1 class="t">${esc(short(g))}</h1><span class="spacer"></span>${bar(g)}<button class="icon-btn" data-do="copy" data-text="${esc(urls(inOrder(g).map(refOf)))}"${tip("Copy URLs")}>${icon("link")}</button>`, inOrder(g), sel, true) : groupPage(g)) : r.page === "groups" ? groupsPage() : overview());
   app.innerHTML = `<header class="top"><a class="logo" href="/"${tip("Overview")}>${icon("open")}</a><nav class="seg" aria-label="Main">${NAV.map(([p, i, l]) => a(`/${p}`, `${icon(i)}<span class="lbl">${l}</span>${p === "prs" && n ? `<em>${n}</em>` : ""}`, r.page === p ? "on" : "", r.page === p ? ' aria-current="page"' : "")).join("")}</nav><span class="spacer"></span>
-      <span id="busy" class="${S.busy ? "on" : ""}"${tip("Updating")}></span><button class="btn" data-do="palette">${icon("search")}<span class="lbl">Go to</span><kbd>⌘K</kbd></button>
+      <button id="status" data-do="refresh"></button><button class="btn" data-do="palette">${icon("search")}<span class="lbl">Go to</span><kbd>⌘K</kbd></button>
       ${menu("settings", `<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="1.9"/><circle cx="6" cy="11" r="1.9"/></svg>`, `<h3>Show</h3>${check(S.drafts, "Drafts", 'data-do="show" data-text="drafts"')}${check(S.bots, "Bots", 'data-do="show" data-text="bots"')}<hr><h3>Theme</h3><div class="seg">${["light", "dark", "system"].map((t) => `<button data-do="theme" data-text="${t}" class="${theme() === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div><hr><button data-do="keys">${icon("terminal")}Keyboard shortcuts<kbd>?</kbd></button><button data-do="refresh">${icon("refresh")}Update now<kbd>r</kbd></button>${S.at ? `<p class="sub">Updated ${ago(S.at)}</p>` : ""}`, "icon-btn").replace('aria-expanded', `${tip("Display")} aria-expanded`)}</header>
-    <main>${alerts()}${page}</main>${S.picked.size ? `<div class="bulk" role="toolbar" aria-label="Selected"><b>${S.picked.size} selected</b><button class="btn" data-do="copy" data-text="${esc(urls([...S.picked]))}">${icon("link")}Copy URLs</button><button class="btn" data-do="togroup">${icon("group")}Add to group</button><button class="icon-btn" data-do="unpick"${tip("Clear")}>${icon("x")}</button></div>` : ""}`;
+    <main>${alerts()}${page}</main>${S.picked.size ? `<div class="bulk" role="toolbar" aria-label="Selected"><b>${S.picked.size} selected</b><button class="btn" data-do="copy" data-text="${esc(urls([...S.picked]))}">${icon("link")}Copy URLs</button><button class="btn" data-do="togroup">${icon("group")}Add to group</button>${shared().slice(0, 1).map((g) => `<button class="btn" data-do="drop" data-id="${esc(g.id)}" data-text="${esc([...S.picked].join(" "))}">${icon("x")}Remove from ${esc(short(g))}</button>`).join("")}<button class="icon-btn" data-do="unpick"${tip("Clear  Esc")}>${icon("x")}</button></div>` : ""}`;
+  status();
   document.body.classList.toggle("has-pr", !!sel && !!$(".split"));
   if (same) { if ($(".pane")) $(".pane").scrollTop = scroll; if ($(".right") && app.dataset.pr === prKey) $(".right").scrollTop = rscroll; }
-  else scrollTo(0, 0);
+  else { scrollTo(0, 0); S.cursor = ""; }
   if (sel && app.dataset.pr !== prKey) $(".item.on")?.scrollIntoView({ block: "nearest" });
   app.dataset.key = key; app.dataset.pr = prKey;
-  if (!$("#mode")) $("#mock").innerHTML = `<b>Mockup</b><select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select><span class="sub">Changes stay in this tab</span><a class="quiet" href="/a" data-hard>Round one</a>`;
+  $("#mock").innerHTML = `<b>Mockup</b>${r.page ? "" : `<span class="seg">${OVERVIEWS.map(([k, l]) => `<button data-do="overview" data-text="${k}" class="${saved("overview", "focus") === k ? "on" : ""}">${l}</button>`).join("")}</span>`}<select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select><span class="sub">Changes stay in this tab</span><a class="quiet" href="/a" data-hard>Round one</a>`;
   $<HTMLSelectElement>("#mode").value = S.mode;
+  if (S.cursor) { const c = $$(ROWS).find((x) => x.dataset.ref === S.cursor); c ? c.classList.add("cursor") : (S.cursor = ""); if (c && rowed && c.tagName === "TR") c.focus({ preventScroll: true }); }
   if (was === "q") { const q = $<HTMLInputElement>("#q"); q?.focus(); q?.setSelectionRange(q.value.length, q.value.length); }
   if (focus) $$(".grip").find((x) => x.dataset.text === focus)?.focus();
   document.title = `${n ? `(${n}) ` : ""}${sel ? `${shortRef(refOf(sel))}` : g ? short(g) : NAV.find((x) => x[0] === r.page)?.[2] ?? "Overview"} · PR dashboard`;
@@ -348,8 +399,15 @@ const makeGroup = (name: string, prs: string[]): Group => ({ id: newId(name), na
 const toGroup = (refs: string[]) => ask("Add to a group, or type a new name", () => groupHits((g) => change(`Added to ${short(g)}`, () => { g = S.groups.find((x) => x.id === g.id)!; g.prs = [...new Set([...g.prs, ...refs])]; S.picked.clear(); })),
   (q) => ({ l: `New group “${esc(q)}”`, s: "", i: "plus", h: q, run: () => change(`Created ${q}`, () => { S.groups = [makeGroup(q, refs), ...S.groups]; S.picked.clear(); }) }));
 
+function drop(id: string, refs: string[]) {
+  const g = S.groups.find((x) => x.id === id)!, r = route(), gone = refs.some((x) => sameRef(x, r.q.get("pr") ?? ""));
+  change(`Removed ${refs.length > 1 ? plural(refs.length, "PR") : shortRef(refs[0])} from ${short(g)}`, () => { const x = S.groups.find((y) => y.id === id)!; x.prs = x.prs.filter((p) => !refs.some((q) => sameRef(p, q))); S.picked.clear(); });
+  if (gone && r.page === "groups") go(here({ pr: "" }));
+}
+// The groups every selected PR is in.
+const shared = () => active().filter((g) => S.picked.size && [...S.picked].every((r) => g.prs.some((x) => sameRef(x, r))));
 const DOES: Record<string, (el: HTMLElement) => void> = {
-  refresh: () => { S.mode = "live"; S.menu = ""; if (S.error) { S.error = ""; S.ready = false; } render(); load().then(() => toast("Up to date")); },
+  refresh: () => { S.mode = "live"; S.menu = ""; S.warn = ""; if (S.error) { S.error = ""; S.ready = false; } render(); load(true); },
   copy: (el) => navigator.clipboard.writeText(el.dataset.text!).then(() => toast(el.dataset.text!.startsWith("- ") ? `Copied ${plural(el.dataset.text!.split("\n").length, "URL")}` : "Copied the link"), () => toast("The browser blocked copying")),
   soon: (el) => toast(`${el.dataset.text}: not wired in the mockup`),
   menu: (el) => { S.menu = S.menu === el.dataset.text ? "" : el.dataset.text!; render(); },
@@ -357,7 +415,7 @@ const DOES: Record<string, (el: HTMLElement) => void> = {
   filter: (el) => { const k = el.dataset.key!, v = new Set(list(k)), x = el.dataset.text!, m = S.menu; v.has(x) ? v.delete(x) : v.add(x); go(here({ [k]: [...v].join(",") }), true); S.menu = m; render(); },
   clear: (el) => go(here({ [el.dataset.key!]: "" }), true),
   clearall: () => go(here({ repo: "", in: "", by: "", q: "" }), true),
-  pick: (el) => { const k = el.dataset.text!; S.picked.has(k) ? S.picked.delete(k) : S.picked.add(k); render(); },
+  pick: (el) => { const k = el.dataset.text!; S.cursor = S.anchor = k; S.picked.has(k) ? S.picked.delete(k) : S.picked.add(k); render(); },
   pickall: () => { const all = $$("tbody tr[data-ref]").map((x) => x.dataset.ref!); all.every((x) => S.picked.has(x)) ? S.picked.clear() : all.forEach((x) => S.picked.add(x)); render(); },
   unpick: () => { S.picked.clear(); render(); },
   show: (el) => { const k = el.dataset.text as "drafts" | "bots"; S[k] = !S[k]; localStorage.setItem(`mock-${k}`, S[k] ? "1" : "0"); render(); },
@@ -377,8 +435,11 @@ const DOES: Record<string, (el: HTMLElement) => void> = {
     ask(`${shortRef(refOf(p))} depends on…`, () => prHits([...own(), ...everyone().filter((x) => !isMine(x))].filter((x) => !no.has(refOf(x).toLowerCase())).sort((x, y) => +near.has(refOf(y).toLowerCase()) - +near.has(refOf(x).toLowerCase())), (x) => change(`Now waits for ${shortRef(refOf(x))}`, () => { S.needs = [...S.needs, { pr: refOf(p), on: refOf(x) }]; })));
   },
   unlink: (el) => change("Dependency removed", () => { S.needs = S.needs.filter((n) => !(sameRef(n.pr, el.dataset.id!) && sameRef(n.on, el.dataset.text!))); }),
+  drop: (el) => drop(el.dataset.id!, el.dataset.text!.split(" ")),
+  overview: (el) => { localStorage.setItem("mock-overview", el.dataset.text!); go("/"); },
+  pile: (el) => { const k = el.dataset.text!; S.open.has(k) ? S.open.delete(k) : S.open.add(k); render(); },
   grip: () => {},
-  keys: () => { const d = $<HTMLDialogElement>("#palette"); S.menu = ""; render(); d.innerHTML = `<div class="keys"><h2>Keyboard shortcuts</h2><dl>${[["⌘ K", "Go to anything"], ["1 – 4", "Overview, pull requests, groups, repositories"], ["j  k", "Next, previous"], ["↵", "Open; again for GitHub"], ["Esc", "Close, or go back"], ["/", "Filter"], ["x", "Select"], ["c", "Copy the link"], ["g", "Add to a group"], ["d", "Depends on…"], ["r", "Update now"]].map(([k, l]) => `<dt><kbd>${k}</kbd></dt><dd>${l}</dd>`).join("")}</dl></div>`; d.showModal(); },
+  keys: () => { const d = $<HTMLDialogElement>("#palette"); S.menu = ""; render(); d.innerHTML = `<div class="keys"><h2>Keyboard shortcuts</h2><dl>${[["⌘ K", "Go to anything"], ["1 – 4", "Switch page"], ["/", "Filter, then ↓ into the list"], ["r", "Update now"], ["↑ ↓", "Move, also j and k"], ["Home End", "First, last"], ["↵", "Open; again for GitHub"], ["o", "Open on GitHub"], ["Esc", "Step back"], ["Space", "Select, also x"], ["⇧ ↑ ↓", "Select more"], ["⌘ A", "Select all"], ["c", "Copy the link, or the selected ones"], ["g", "Add to a group"], ["d", "Depends on…"], ["⌫", "Remove from the group"], ["⌥ ↑ ↓", "Move within the group"]].map(([k, l]) => `<dt><kbd>${k}</kbd></dt><dd>${l}</dd>`).join("")}</dl></div>`; d.showModal(); },
 };
 
 // ----------------------------------------------------------------- events --
@@ -390,6 +451,7 @@ document.addEventListener("click", (e) => {
   if (b) return DOES[b.dataset.do!]?.(b);
   if (l) { if (!l.target && !("hard" in l.dataset) && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); go(l.getAttribute("href")!); } return; }
   const tr = t.closest<HTMLElement>("tr[data-ref], tr[data-href]");
+  if (tr) S.cursor = tr.dataset.ref ?? "";
   if (tr && !t.closest("input") && !getSelection()?.toString()) return go(tr.dataset.href ?? prUrl(find(tr.dataset.ref!)!));
   if (S.menu && !t.closest(".menu")) { S.menu = ""; render(); }
 });
@@ -410,7 +472,7 @@ document.addEventListener("pointerdown", (e) => {
   const grip = (e.target as HTMLElement).closest<HTMLElement>(".grip"); if (!grip || e.button) return;
   e.preventDefault(); grip.focus();
   const ref = grip.dataset.text!, before = structuredClone({ groups: S.groups, needs: S.needs }), first = $$(".line li").findIndex((x) => x.dataset.ref === ref);
-  S.drag = ref; tipBox.hidden = true;
+  S.cursor = ref; S.drag = ref; tipBox.hidden = true;
   const over = (ev: PointerEvent) => { const i = $$(".line li").findIndex((x) => { const b = x.getBoundingClientRect(); return ev.clientY >= b.top && ev.clientY < b.bottom; }); if (i >= 0) reorder(ref, i, true); if (ev.clientY < 90) scrollBy(0, -12); if (ev.clientY > innerHeight - 90) scrollBy(0, 12); };
   const end = (undo = false) => {
     removeEventListener("pointermove", over); removeEventListener("pointerup", drop); removeEventListener("pointercancel", cancel); removeEventListener("keydown", esc2, true); S.drag = "";
@@ -430,27 +492,41 @@ document.addEventListener("keydown", (e) => {
     if (n && e.key === "Enter") { e.preventDefault(); choose(hit); }
     return;
   }
-  if (/INPUT|SELECT|TEXTAREA/.test(t.tagName) && (t as HTMLInputElement).type !== "checkbox") { if (e.key === "Escape") t.blur(); return; }
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
-  if (t.dataset?.do === "grip" && (e.key === "ArrowUp" || e.key === "ArrowDown")) { e.preventDefault(); return reorder(t.dataset.text!, $$(".line li").findIndex((x) => x.dataset.ref === t.dataset.text) + (e.key === "ArrowDown" ? 1 : -1)); }
+  if (/INPUT|SELECT|TEXTAREA/.test(t.tagName) && (t as HTMLInputElement).type !== "checkbox") { if (e.key === "Escape") t.blur(); if (t.id === "q" && (e.key === "ArrowDown" || e.key === "Enter")) { e.preventDefault(); const x = $("tbody tr[data-ref]"); if (x) { S.cursor = x.dataset.ref!; render(); $("tbody tr.cursor")?.focus(); } } return; }
+  const items = $$(ROWS), open = r.q.get("pr") ?? "", cur = open || S.cursor, at = items.findIndex((x) => x.dataset.ref === cur), inTable = r.page === "prs" && !open, refs = items.map((x) => x.dataset.ref!);
+  if ((e.metaKey || e.ctrlKey) && e.key === "a" && inTable) { e.preventDefault(); refs.forEach((x) => S.picked.add(x)); return render(); }
+  if (e.metaKey || e.ctrlKey) return;
+  const way = e.key === "ArrowDown" || e.key === "j" ? 1 : e.key === "ArrowUp" || e.key === "k" ? -1 : 0;
+  if (t.dataset?.do === "grip" && way) { e.preventDefault(); return reorder(t.dataset.text!, refs.indexOf(t.dataset.text!) + way); }
+  if (e.altKey) { if (way && r.id && !open && at >= 0) { e.preventDefault(); reorder(cur, at + way); } return; }
+  if ((way || e.key === "Home" || e.key === "End") && items.length) {
+    e.preventDefault();
+    const to = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : Math.max(0, Math.min(items.length - 1, at < 0 ? 0 : at + way));
+    if (open) return go(prUrl(find(refs[to])!), true);
+    // Shift grows or shrinks the selection from where it started.
+    if (e.shiftKey && inTable && at >= 0) {
+      if (!S.anchor || !refs.includes(S.anchor)) S.anchor = cur;
+      const from = refs.indexOf(S.anchor), span = (x: number) => refs.slice(Math.min(from, x), Math.max(from, x) + 1);
+      span(at).forEach((x) => S.picked.delete(x)); span(to).forEach((x) => S.picked.add(x));
+      S.cursor = refs[to]; render();
+    } else { S.anchor = ""; items[at]?.classList.remove("cursor"); S.cursor = refs[to]; items[to].classList.add("cursor"); }
+    const el = $$(ROWS)[to]; if (el.tagName === "TR") { $$("tbody tr[tabindex='0']").forEach((x) => (x.tabIndex = -1)); el.tabIndex = 0; el.focus({ preventScroll: true }); } else (document.activeElement as HTMLElement)?.blur?.();
+    el.scrollIntoView({ block: "nearest" }); tipBox.hidden = true;
+    return;
+  }
   if (/^[1-4]$/.test(e.key)) return go(`/${NAV[+e.key - 1][0]}`);
   if (e.key === "/") { e.preventDefault(); return $("#q") ? $("#q").focus() : goTo(); }
   if (e.key === "?") return DOES.keys(t);
   if (e.key === "r") return DOES.refresh(t);
-  const items = $$(".pane .item, tbody tr[data-ref], .line li"), open = r.q.get("pr") ?? "", cur = open || $(".cursor")?.dataset.ref || "", at = items.findIndex((x) => x.dataset.ref === cur);
-  if ((e.key === "j" || e.key === "k") && items.length) {
-    const x = items[Math.max(0, Math.min(items.length - 1, at < 0 ? 0 : at + (e.key === "j" ? 1 : -1)))];
-    if (open) go(prUrl(find(x.dataset.ref!)!), true);
-    else { items[at]?.classList.remove("cursor"); x.classList.add("cursor"); x.scrollIntoView({ block: "nearest" }); }
-    return;
-  }
-  const p = find(cur);
-  if (p && e.key === "Enter" && !/^(A|BUTTON|SUMMARY)$/.test(t.tagName)) open ? window.open(p.url, "_blank", "noreferrer") : go(prUrl(p));
-  if (p && e.key === "x" && !open && r.page === "prs") { DOES.pick(Object.assign(document.createElement("i"), {}) && ({ dataset: { text: refOf(p) } } as unknown as HTMLElement)); $$("tbody tr[data-ref]").find((x) => x.dataset.ref === cur)?.classList.add("cursor"); }
-  if (p && e.key === "c") navigator.clipboard.writeText(p.url).then(() => toast("Copied the link"), () => toast("The browser blocked copying"));
-  if (p && e.key === "g") { e.preventDefault(); toGroup([refOf(p)]); }
-  if (p && e.key === "d") { e.preventDefault(); DOES.depend({ dataset: { id: refOf(p) } } as unknown as HTMLElement); }
-  if (e.key === "Escape") { if (S.menu) { S.menu = ""; render(); } else if (S.picked.size) DOES.unpick(t); else if (open) go(here({ pr: "" })); else if (r.id) go("/groups"); }
+  const p = find(cur), many = inTable && S.picked.size ? [...S.picked] : p ? [refOf(p)] : [], el = (dataset: Record<string, string>) => ({ dataset } as unknown as HTMLElement);
+  if (p && e.key === "Enter" && !/^(A|BUTTON|SUMMARY|INPUT)$/.test(t.tagName)) return open ? void window.open(p.url, "_blank", "noreferrer") : go(prUrl(p));
+  if (p && inTable && (e.key === "x" || (e.key === " " && !/^(A|BUTTON|INPUT)$/.test(t.tagName)))) { e.preventDefault(); return DOES.pick(el({ text: refOf(p) })); }
+  if (p && e.key === "o") return void window.open(p.url, "_blank", "noreferrer");
+  if (many.length && e.key === "c") return DOES.copy(el({ text: many.length > 1 || S.picked.size ? urls(many) : p!.url }));
+  if (many.length && e.key === "g") { e.preventDefault(); return toGroup(many); }
+  if (p && e.key === "d") { e.preventDefault(); return DOES.depend(el({ id: refOf(p) })); }
+  if (e.key === "Backspace" || e.key === "Delete") { const g = inTable && S.picked.size ? shared()[0]?.id : r.page === "groups" ? r.id : ""; if (g && many.length) { const next = refs[at + 1] ?? refs[at - 1] ?? ""; e.preventDefault(); drop(g, many); if (!open && !inTable) { S.cursor = next; render(); } } return; }
+  if (e.key === "Escape") { if (S.menu) { S.menu = ""; render(); } else if (S.picked.size) DOES.unpick(t); else if (open) { S.cursor = open; go(here({ pr: "" })); } else if (S.cursor) { S.cursor = ""; (document.activeElement as HTMLElement)?.blur?.(); $(".cursor")?.classList.remove("cursor"); } else if (r.id) go("/groups"); }
 });
 addEventListener("popstate", render);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
