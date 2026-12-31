@@ -308,7 +308,8 @@ export function prByRef(ref: string): PR | undefined {
   let best = store.refs.get(key);
   for (const e of store.lists.values()) {
     const p = e.prs.find((x) => refOf(x).toLowerCase() === key);
-    if (p && (!best || p.updatedAt > best.updatedAt)) best = p;
+    // On the same updatedAt the list's copy is the newer read, unless it lacks the details.
+    if (p && (!best || p.updatedAt > best.updatedAt || (p.updatedAt === best.updatedAt && (!p.partial || best.partial)))) best = p;
   }
   return best;
 }

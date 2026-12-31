@@ -269,7 +269,10 @@ const DETAIL_BATCH = 8;
 const settling = (p: PullRequest) =>
   p.state === "open" && (p.ci.state === "PENDING" || p.ci.state === "EXPECTED" || p.merge.mergeable === "UNKNOWN" || p.merge.status === "UNKNOWN");
 
-export function detailStatus(light: PullRequest): "fresh" | "stale" | "none" {
+// `openAge`: how long an open PR's details count as current. Resolving a review thread, or
+// a review being dismissed, doesn't move updatedAt either, so an explicit refresh asks for
+// a much shorter age than the default.
+export function detailStatus(light: PullRequest, openAge = 10 * 60_000): "fresh" | "stale" | "none" {
   const d = details.get(keyOf(refOfPr(light)));
   if (!d) return "none";
   if (d.pr.updatedAt < light.updatedAt || d.pr.state !== light.state) return "stale";
@@ -277,14 +280,14 @@ export function detailStatus(light: PullRequest): "fresh" | "stale" | "none" {
   // check re-run) without its updatedAt moving, so it's read again after a while.
   if (d.pr.state !== "open") return "fresh";
   const age = Date.now() - d.at;
-  if (settling(d.pr) ? age > 30_000 : age > 10 * 60_000) return "stale";
+  if (settling(d.pr) ? age > 30_000 : age > openAge) return "stale";
   return "fresh";
 }
 
 // A list's PR with the details known so far (perhaps older), and how current they are.
-export function withDetails(light: PullRequest): PullRequest {
+export function withDetails(light: PullRequest, openAge?: number): PullRequest {
   const d = details.get(keyOf(refOfPr(light)));
-  const detail = detailStatus(light);
+  const detail = detailStatus(light, openAge);
   if (!d) return { ...light, detail };
   const { partial: _partial, ...known } = d.pr;
   const listed = {

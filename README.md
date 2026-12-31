@@ -139,7 +139,7 @@ on this Mac.
   group lists its PRs in **Merge order** (what others depend on comes first) or **Custom** order: drag a row by
   its handle, or press ↑ ↓ on the handle, or ⌥↑ ⌥↓ on a row. Each row says what it needs next and which PR to
   merge next. **Copy URLs** copies a bullet list of PR links. **Add PR** takes a search or a pasted link. The ✕
-  on a row, the ✕ beside a group's name on an open PR, or ⌫ removes a PR from the group. The **⋯** menu renames,
+  on a row, the ✕ beside a group's name on an open PR, or ⌫ removes a PR from the group, after asking. The **⋯** menu renames,
   describes, archives or deletes it (after a confirmation). **Suggested** groups come from open PRs in
   different repositories that share a branch name or a ticket key like `ABC-123`. Groups live in the same
   `state.json` as the tracked repositories.
@@ -148,7 +148,8 @@ on this Mac.
   repository, with **Add** under **Depends on** on an open PR, or `d`. A PR that's ready but still waits for
   another says **Merge #12 first** and doesn't count as needing you. Circles are refused, and a dependency closed
   without merging no longer holds a PR up.
-- Every change to groups and dependencies says what it did, with **Undo**.
+- Removing anything (a PR from a group, a dependency, a group, a tracked repository) asks first. Adding,
+  moving, renaming and archiving happen at once and say what they did, with **Undo**.
 - Only the latest run of each check counts: older runs on the same commit (re-runs, cancelled duplicates) are
   left out, so a check that failed and then passed shows as passing. A run whose only bad checks were cancelled
   says **Re-run cancelled checks**.
@@ -227,7 +228,7 @@ it. Anything that can reach it can change your groups, but nothing it offers cha
 - The tracked repositories, the groups and the dependencies you add are kept in `~/.config/pr-dashboard/state.json` (`$PRDASH_HOME`
   moves it).
 - `src/web/` is the page: plain TypeScript and CSS, bundled by Bun, with no dependencies. `app.ts` draws every
-  view, holds the keys and the **Go to** palette, and makes each change with its Undo; `data.ts` loads and
+  view, holds the keys and the **Go to** palette, and makes each change (asking first for a removal, with Undo for the rest); `data.ts` loads and
   caches; `picker.ts` is the **Add repositories** dialog. `model.ts` (what each PR's state means, dependencies,
   group progress, suggestions) is shared with the server.
 - `src/running.ts` finds alm previews and servers on this machine and the branch each runs, for **Running on
