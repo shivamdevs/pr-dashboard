@@ -137,7 +137,7 @@ const here = (patch: Record<string, string>, path = location.pathname) => {
 const groupUrl = (g: Group, pr?: PR) => here(pr ? { pr: refOf(pr) } : {}, `/groups/${encodeURIComponent(g.id)}`);
 const prUrl = (p: PR) => {
   const r = route();
-  if (r.page === "prs" || (r.page === "groups" && r.id)) return here({ pr: refOf(p) });
+  if (r.page === "prs" || (r.page === "groups" && r.id) || (!r.page && look() === "inbox")) return here({ pr: refOf(p) });
   const g = groupsOf(p)[0];
   return g ? groupUrl(g, p) : here({ pr: refOf(p) }, "/prs");
 };
@@ -165,7 +165,7 @@ const bar = (g: Group) => { const s = stats(g), meant = g.prs.length - s.closed;
 const ref = (p: PR) => `<span class="ref">${esc(p.repo.split("/")[1])}#${p.number}</span>`;
 const size = (p: PR) => `<span class="num add">+${p.additions.toLocaleString()}</span> <span class="num del">−${p.deletions.toLocaleString()}</span>`;
 const menu = (key: string, face: string, body: string, cls = "btn") => `<div class="multi"><button class="${cls}" data-do="menu" data-text="${key}" aria-expanded="${S.menu === key}">${face}</button>${S.menu === key ? `<div class="menu">${body}</div>` : ""}</div>`;
-const check = (on: boolean, label: string, attrs: string, lead = "", n = "") => `<button role="menuitemcheckbox" aria-checked="${on}" ${attrs}><span class="box">${on ? icon("check") : ""}</span>${lead}<span class="t">${esc(label)}</span>${n ? `<span class="num">${n}</span>` : ""}</button>`;
+const check = (on: boolean, label: string, attrs: string, lead = "", n = "") => `<button role="menuitemcheckbox" aria-checked="${on}" ${attrs}><span class="bcard">${on ? icon("check") : ""}</span>${lead}<span class="t">${esc(label)}</span>${n ? `<span class="num">${n}</span>` : ""}</button>`;
 const empty = (i: string, t: string, body = "") => `<div class="empty">${icon(i)}<b>${t}</b>${body ? `<span>${body}</span>` : ""}</div>`;
 const skeleton = (n = 9) => `<div class="skels" aria-label="Loading">${"<div class='skel'><i></i><b></b><i></i></div>".repeat(n)}</div>`;
 const blocked = () => S.error || S.mode === "down" ? empty("conflict", "Can't reach the dashboard", `${esc(S.error || "The server isn't answering.")}<br><button class="btn primary" data-do="refresh">Try again</button>`) : !S.ready || S.mode === "loading" ? skeleton() : "";
@@ -280,9 +280,81 @@ function prsPage(sel?: PR) {
 // --------------------------------------------------------- overview, others --
 
 // The overview: one thing to do now and what it frees, then the rest by kind of work.
+// Four takes on the overview, picked in the mockup bar.
+const LOOKS: [string, string][] = [["list", "List"], ["bento", "Bento"], ["sections", "Sections"], ["inbox", "Inbox"]];
+const look = () => saved("look", "list");
+const overview = () => ({ bento: bentoPage, sections: sectionsPage, inbox: inboxPage }[look()] ?? listPage)();
+const todoList = () => (S.mode === "clear" ? [] : [...own().filter(needsYou), ...asked()].sort(byImpact));
+const waitList = () => own().filter((p) => WAITING.includes(step(p).key));
+const recent = (days: number) => (S.mergedPrs ?? []).filter((p) => Date.now() - +new Date(p.mergedAt!) < days * 864e5).sort((x, y) => y.mergedAt!.localeCompare(x.mergedAt!));
+// What a PR frees once merged, in merge order.
+const freedBy = (p: PR) => mergeOrder([...dependents(refOf(p))].map(find).filter((x): x is PR => x?.state === "open"));
+const chainlet = (prs: PR[]) => `<div class="chainlet">${prs.map((p, i) => a(prUrl(p), icon(step(p).icon), `dot ${step(p).tone} ${joined(prs, i) ? "linked" : ""}`, tip(`#${p.number} ${p.title}\n${step(p).label}`))).join("")}</div>`;
+function spark(days = 28, h = 30) {
+  const by = new Map<string, number>(), now = Date.now();
+  for (const p of S.mergedPrs ?? []) { const d = new Date(p.mergedAt!).toLocaleDateString("en-CA"); by.set(d, (by.get(d) ?? 0) + 1); }
+  const n = Array.from({ length: days }, (_, i) => by.get(new Date(now - (days - 1 - i) * 864e5).toLocaleDateString("en-CA")) ?? 0), max = Math.max(1, ...n);
+  return `<span class="spark" aria-hidden="true">${n.map((v, i) => `<i style="height:${v ? Math.max(3, (v / max) * h) : 1}px" class="${v ? "" : "zero"}"${tip(`${new Date(now - (days - 1 - i) * 864e5).toLocaleDateString(undefined, { day: "numeric", month: "short" })}: ${v || "none"}`, false)}></i>`).join("")}</span>`;
+}
+// Things that happened, from what GitHub already told us: reviews, merges, new PRs.
+function activity(limit: number) {
+  const ev: { at: string; html: string; p: PR }[] = [], week = Date.now() - 7 * 864e5;
+  for (const p of [...own(), ...asked()]) {
+    for (const v of p.review.reviews) if (v.at && +new Date(v.at) > week && !S.me.includes(v.login)) ev.push({ at: v.at, p, html: `${who(v.avatar, v.login)}<span><b>${esc(v.login)}</b> ${v.state === "APPROVED" ? "approved" : v.state === "CHANGES_REQUESTED" ? "asked for changes on" : "commented on"}` });
+    if (+new Date(p.createdAt) > week && isMine(p)) ev.push({ at: p.createdAt, p, html: `<span class="mark neutral">${icon("open")}</span><span>You opened` });
+  }
+  for (const p of recent(7)) ev.push({ at: p.mergedAt!, p, html: `<span class="mark merged">${icon("merged")}</span><span>Merged` });
+  return ev.sort((x, y) => y.at.localeCompare(x.at)).slice(0, limit).map((e) => `<li data-ref="${esc(refOf(e.p))}">${e.html} ${a(e.p.state === "open" ? prUrl(e.p) : e.p.url, `<span class="t">${title(e.p)}</span>`, "name", e.p.state === "open" ? "" : ' target="_blank" rel="noreferrer"')}</span><span class="num when">${age(e.at)}</span></li>`).join("") || `<li class="sub">Quiet week</li>`;
+}
+const greet = () => { const h = new Date().getHours(); return h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening"; };
+
+// Bento: a few numbers, then cards of different weight.
+function bentoPage() {
+  const todo = todoList(), [now] = todo, still = waitList(), ready = own().filter((p) => step(p).key === "ready").length, m = S.mergedPrs ? recent(28).length : "…";
+  const tile = (to: string, n: number | string, l: string, i: string, tone: string, extra = "") => a(to, `<span class="tl"><span class="mark ${tone}">${icon(i)}</span>${l}</span><b>${n}</b>${extra}`, "tile");
+  const groups = active().map((g) => { const nx = stats(g).prs.filter(yours).sort(byImpact)[0]; return `<li>${a(groupUrl(g), `<span class="t">${esc(short(g))}</span>`, "name")}${nx ? `<span class="tone ${step(nx).tone}">${esc(step(nx).label)}</span>` : `<span class="sub">${esc(stats(g).status.label)}</span>`}${bar(g)}</li>`; }).join("");
+  return `<div class="ov bento"><header><h1>${greet()}</h1><p class="sub">${new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}</p></header>
+    <div class="tiles">${tile(here({ view: "you" }, "/prs"), todo.length, "Need you", "bolt", todo.length ? "serious" : "neutral")}${tile(here({ view: "ready" }, "/prs"), ready, "Ready to merge", "check", "good")}${tile(here({ view: "waiting" }, "/prs"), still.length, "Waiting on others", "hourglass", "warning")}${tile("/prs", m, "Merged in 4 weeks", "merged", "merged", spark())}</div>
+    <div class="cards">
+      <section class="bcard upnext">${now ? `<h2>Next up</h2><div class="top-line">${node(now)}<div><h3>${a(prUrl(now), title(now))}</h3><p>${ref(now)}${groupsOf(now)[0] ? `<span>${esc(short(groupsOf(now)[0]))}</span>` : ""}</p></div>${act(now)}</div>${freedBy(now).length ? `<div class="frees-line"><span>Unblocks ${freedBy(now).length}</span>${chainlet(freedBy(now))}</div>` : ""}` : `<h2>Next up</h2><p class="calm-line">${icon("check")}Nothing needs you</p>`}</section>
+      <section class="bcard"><h2>${a("/groups", "Groups", "quiet")}</h2><ul class="glist">${groups || `<li class="sub">No groups</li>`}</ul></section>
+      <section class="bcard"><h2>${a(here({ view: "you" }, "/prs"), "To do", "quiet")}<span class="num">${Math.max(0, todo.length - 1)}</span></h2><ul class="tlist">${todo.slice(1, 9).map((p) => `<li data-ref="${esc(refOf(p))}">${node(p)}${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}<span class="tone ${step(p).tone}">${esc(step(p).label)}</span></li>`).join("")}</ul>${todo.length > 9 ? a(here({ view: "you" }, "/prs"), `${todo.length - 9} more`, "quiet more") : ""}</section>
+      <section class="bcard"><h2>This week</h2><ul class="feed">${activity(8)}</ul></section>
+    </div></div>`;
+}
+
+// Sections: every PR in the section for what it is waiting on, like a mail inbox.
+const SECTIONS: [string, string, (p: PR) => boolean][] = [
+  ["fix", "Needs a fix", (p) => isMine(p) && ["conflicts", "ci", "changes", "threads", "behind"].includes(step(p).key)],
+  ["asked", "Reviews asked of you", (p) => step(p).key === "asked"],
+  ["ready", "Ready to merge", (p) => step(p).key === "ready"],
+  ["request", "Needs a reviewer", (p) => step(p).key === "request"],
+  ["review", "Waiting for reviewers", (p) => step(p).key === "review"],
+  ["other", "Waiting on CI or another PR", (p) => ["running", "after", "blocked", "checking", "loading"].includes(step(p).key)],
+  ["draft", "Drafts", (p) => p.draft],
+];
+const closed = () => new Set(saved("closed", "draft").split(",").filter(Boolean));
+function sectionsPage() {
+  const all = [...own(), ...asked()], shut = closed(), merged = recent(14);
+  const sets = SECTIONS.map(([k, l, f]) => [k, l, all.filter(f).sort(byImpact)] as const);
+  const rowOf = (p: PR) => { const c = ci(p), rv = reviewView(p); return `<tr data-ref="${esc(refOf(p))}"><td class="s-t"><div>${node(p)}<span class="two">${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}<span class="under">${ref(p)}${groupsOf(p)[0] ? `<span class="sub">${esc(short(groupsOf(p)[0]))}</span>` : ""}</span></span>${frees(p)}</div></td><td class="s-step"><span class="tone ${step(p).tone}">${esc(step(p).label)}</span></td><td class="s-rv"><div>${mark(rv)}${people(p)}</div></td><td class="s-ci">${mark(c, `${c.label}: ${ciText(p)}`)}</td><td class="s-size">${size(p)}</td><td class="num s-when">${age(p.updatedAt)}</td></tr>`; };
+  const sec = (k: string, l: string, n: number, body: string) => `<section class="sec ${shut.has(k) || !n ? "shut" : ""}" id="s-${k}"><button class="sec-bar" data-do="fold" data-text="${k}" aria-expanded="${!shut.has(k) && !!n}" ${n ? "" : "disabled"}>${icon("chevron")}<span class="num">${n}</span>${l}</button>${!shut.has(k) && n ? body : ""}</section>`;
+  return `<div class="ov sections"><nav class="rail" aria-label="Sections">${sets.map(([k, l, prs]) => `<a href="#s-${k}" class="${prs.length ? "" : "zero"}" data-hard>${l}<span class="num">${prs.length}</span></a>`).join("")}<a href="#s-merged" class="${merged.length ? "" : "zero"}" data-hard>Merged in 2 weeks<span class="num">${merged.length}</span></a></nav>
+    <div class="secs">${sets.map(([k, l, prs]) => sec(k, l, prs.length, `<table><tbody>${prs.map(rowOf).join("")}</tbody></table>`)).join("")}
+    ${sec("merged", "Merged in 2 weeks", merged.length, `<table class="done"><tbody>${merged.map((p) => `<tr><td class="s-t"><div><span class="node merged">${icon("merged")}</span><span class="two">${out(p.url, `<span class="t">${title(p)}</span>`, "name")}<span class="under">${ref(p)}</span></span></div></td><td class="num s-when">${age(p.mergedAt!)}</td></tr>`).join("")}</tbody></table>`)}</div></div>`;
+}
+
+// Inbox: the queue on the left, the chosen PR beside it.
+function inboxPage() {
+  const todo = todoList(), still = waitList(), q = route().q.get("pr"), sel = (q && find(q)) || todo[0] || still[0];
+  if (!sel) return listPage();
+  const head = (l: string, n: number) => `<div class="qhead">${l}<span class="num">${n}</span></div>`;
+  return `<div class="split inbox ${q ? "" : "none-picked"}"><div class="pane">${head("Needs you", todo.length)}${todo.map((p) => row(p, p === sel)).join("")}${still.length ? head("Waiting", still.length) + still.map((p) => row(p, p === sel)).join("") : ""}</div><div class="right">${detail(sel)}</div></div>`;
+}
+
 const KINDS: Record<string, string> = { ready: "Merge", conflicts: "Fix conflicts", ci: "Fix CI", changes: "Make changes", threads: "Answer threads", asked: "Review", request: "Ask for a review", behind: "Update branch", draft: "Finish drafts" };
 const ON: Record<string, string> = { after: "on another PR", review: "on a review", running: "on CI", blocked: "on a rule", checking: "on GitHub" };
-function overview() {
+function listPage() {
   const todo = S.mode === "clear" ? [] : [...own().filter(needsYou), ...asked()].sort(byImpact), [now, ...rest] = todo, still = own().filter((p) => WAITING.includes(step(p).key)), g = now && groupsOf(now)[0];
   const held = now ? new Set(dependents(refOf(now))) : new Set<string>(), freed = mergeOrder([...held].map(find).filter((p): p is PR => p?.state === "open"));
   // Ready ones first: they take one click.
@@ -323,12 +395,12 @@ function render() {
       ${menu("settings", `<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="1.9"/><circle cx="6" cy="11" r="1.9"/></svg>`, `<h3>Show</h3>${check(S.drafts, "Drafts", 'data-do="show" data-text="drafts"')}${check(S.bots, "Bots", 'data-do="show" data-text="bots"')}<hr><h3>Theme</h3><div class="seg">${["light", "dark", "system"].map((t) => `<button data-do="theme" data-text="${t}" class="${theme() === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div><hr><button data-do="keys">${icon("terminal")}Keyboard shortcuts<kbd>?</kbd></button><button data-do="refresh">${icon("refresh")}Update now<kbd>r</kbd></button>${S.at ? `<p class="sub">Updated ${ago(S.at)}</p>` : ""}`, "icon-btn").replace('aria-expanded', `${tip("Display")} aria-expanded`)}</header>
     <main>${alerts()}${page}</main>${S.picked.size ? `<div class="bulk" role="toolbar" aria-label="Selected"><b>${S.picked.size} selected</b><button class="btn" data-do="copy" data-text="${esc(urls([...S.picked]))}">${icon("link")}Copy URLs</button><button class="btn" data-do="togroup">${icon("group")}Add to group</button>${shared().slice(0, 1).map((g) => `<button class="btn" data-do="drop" data-id="${esc(g.id)}" data-text="${esc([...S.picked].join(" "))}">${icon("x")}Remove from ${esc(short(g))}</button>`).join("")}<button class="icon-btn" data-do="unpick"${tip("Clear  Esc")}>${icon("x")}</button></div>` : ""}`;
   status();
-  document.body.classList.toggle("has-pr", !!sel && !!$(".split"));
+  document.body.classList.toggle("has-pr", !!$(".split"));
   if (same) { if ($(".pane")) $(".pane").scrollTop = scroll; if ($(".right") && app.dataset.pr === prKey) $(".right").scrollTop = rscroll; }
   else { scrollTo(0, 0); S.cursor = ""; }
   if (sel && app.dataset.pr !== prKey) $(".item.on")?.scrollIntoView({ block: "nearest" });
   app.dataset.key = key; app.dataset.pr = prKey;
-  $("#mock").innerHTML = `<b>Mockup</b><select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select><span class="sub">Changes stay in this tab</span><a class="quiet" href="/a" data-hard>Round one</a>`;
+  $("#mock").innerHTML = `<b>Mockup</b>${r.page ? "" : `<span class="seg">${LOOKS.map(([k, l]) => `<button data-do="look" data-text="${k}" class="${look() === k ? "on" : ""}">${l}</button>`).join("")}</span>`}<select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select><span class="sub">Changes stay in this tab</span><a class="quiet" href="/a" data-hard>Round one</a>`;
   $<HTMLSelectElement>("#mode").value = S.mode;
   if (S.cursor) { const c = $$(ROWS).find((x) => x.dataset.ref === S.cursor); c ? c.classList.add("cursor") : (S.cursor = ""); if (c && rowed && c.tagName === "TR") c.focus({ preventScroll: true }); }
   if (was === "q") { const q = $<HTMLInputElement>("#q"); q?.focus(); q?.setSelectionRange(q.value.length, q.value.length); }
@@ -410,6 +482,8 @@ const DOES: Record<string, (el: HTMLElement) => void> = {
   },
   unlink: (el) => change("Dependency removed", () => { S.needs = S.needs.filter((n) => !(sameRef(n.pr, el.dataset.id!) && sameRef(n.on, el.dataset.text!))); }),
   drop: (el) => drop(el.dataset.id!, el.dataset.text!.split(" ")),
+  look: (el) => { localStorage.setItem("mock-look", el.dataset.text!); go("/"); },
+  fold: (el) => { const c = closed(), k = el.dataset.text!; c.has(k) ? c.delete(k) : c.add(k); localStorage.setItem("mock-closed", [...c].join(",")); render(); },
   grip: () => {},
   keys: () => { const d = $<HTMLDialogElement>("#palette"); S.menu = ""; render(); d.innerHTML = `<div class="keys"><h2>Keyboard shortcuts</h2><dl>${[["⌘ K", "Go to anything"], ["1 – 4", "Switch page"], ["/", "Filter, then ↓ into the list"], ["r", "Update now"], ["↑ ↓", "Move, also j and k"], ["Home End", "First, last"], ["↵", "Open; again for GitHub"], ["o", "Open on GitHub"], ["Esc", "Step back"], ["Space", "Select, also x"], ["⇧ ↑ ↓", "Select more"], ["⌘ A", "Select all"], ["c", "Copy the link, or the selected ones"], ["g", "Add to a group"], ["d", "Depends on…"], ["⌫", "Remove from the group"], ["⌥ ↑ ↓", "Move within the group"]].map(([k, l]) => `<dt><kbd>${k}</kbd></dt><dd>${l}</dd>`).join("")}</dl></div>`; d.showModal(); },
 };
@@ -465,7 +539,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (/INPUT|SELECT|TEXTAREA/.test(t.tagName) && (t as HTMLInputElement).type !== "checkbox") { if (e.key === "Escape") t.blur(); if (t.id === "q" && (e.key === "ArrowDown" || e.key === "Enter")) { e.preventDefault(); const x = $("tbody tr[data-ref]"); if (x) { S.cursor = x.dataset.ref!; render(); $("tbody tr.cursor")?.focus(); } } return; }
-  const items = $$(ROWS), open = r.q.get("pr") ?? "", cur = open || S.cursor, at = items.findIndex((x) => x.dataset.ref === cur), inTable = r.page === "prs" && !open, refs = items.map((x) => x.dataset.ref!);
+  const items = $$(ROWS), open = r.q.get("pr") ?? (!r.page && look() === "inbox" ? $(".inbox .item.on")?.dataset.ref ?? "" : ""), cur = open || S.cursor, at = items.findIndex((x) => x.dataset.ref === cur), inTable = r.page === "prs" && !open, refs = items.map((x) => x.dataset.ref!);
   if ((e.metaKey || e.ctrlKey) && e.key === "a" && inTable) { e.preventDefault(); refs.forEach((x) => S.picked.add(x)); return render(); }
   if (e.metaKey || e.ctrlKey) return;
   const way = e.key === "ArrowDown" || e.key === "j" ? 1 : e.key === "ArrowUp" || e.key === "k" ? -1 : 0;
