@@ -138,6 +138,10 @@ function showTip(target: HTMLElement) {
   bubble.style.left = `${left}px`;
   bubble.style.top = `${above < 6 ? r.bottom + 8 : above}px`;
 }
+// The page was drawn again under the tooltip: its element is gone.
+export function hideStaleTip() {
+  if (tipFor && !tipFor.isConnected) hideTip();
+}
 export function hideTip() {
   clearTimeout(tipTimer);
   tipFor = null;
@@ -173,23 +177,22 @@ export function installTooltips() {
 
 // ----------------------------------------------------------------- toasts --
 
-let toastTimer = 0;
+// Toasts stack at the bottom right; one with an action (Undo) stays a little longer.
+const toastBox = () => document.getElementById("toasts") ?? Object.assign(document.body.appendChild(document.createElement("div")), { id: "toasts" });
+function addToast(t: HTMLElement, ms: number) {
+  const box = toastBox();
+  box.append(t);
+  while (box.children.length > 3) box.firstElementChild!.remove();
+  window.setTimeout(() => t.remove(), ms);
+}
 export function toast(message: string, action?: string, run?: () => void) {
-  let t = document.querySelector<HTMLDivElement>(".toast");
-  if (!t) {
-    t = document.createElement("div");
-    t.className = "toast";
-    t.setAttribute("role", "status");
-    document.body.append(t);
-  }
-  t.classList.remove("copy-box");
-  t.innerHTML = `<span>${esc(message)}</span>${action ? `<button class="btn small">${esc(action)}</button>` : ""}`;
+  const t = document.createElement("div");
+  t.innerHTML = `<span>${esc(message)}</span>${action ? `<button class="undo">${esc(action)}</button>` : ""}`;
   t.querySelector("button")?.addEventListener("click", () => {
-    t!.remove();
+    t.remove();
     run?.();
   });
-  clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => t?.remove(), 6000);
+  addToast(t, action ? 7000 : 3200);
 }
 
 // -------------------------------------------------------------- clipboard --
@@ -202,21 +205,18 @@ export async function copy(text: string, label: string) {
 // Where the page may not write the clipboard (an app's embedded browser), it shows the
 // text selected so ⌘C / Ctrl+C copies it.
 function manualCopy(text: string, label: string) {
-  toast("");
-  const t = document.querySelector<HTMLDivElement>(".toast")!;
+  const t = document.createElement("div");
   const key = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘C" : "Ctrl+C";
-  t.classList.add("copy-box");
+  t.className = "copy-box";
   const multi = text.includes("\n");
-  t.innerHTML = `<span>Press <kbd>${key}</kbd> to copy the ${esc(label)}</span>${multi ? `<textarea readonly rows="4" aria-label="${esc(label)}"></textarea>` : `<input readonly aria-label="${esc(label)}">`}<button class="btn small" aria-label="Close">${icon("x")}</button>`;
+  t.innerHTML = `<span>Press <kbd>${key}</kbd> to copy ${esc(label)}</span>${multi ? `<textarea readonly rows="4" aria-label="${esc(label)}"></textarea>` : `<input readonly aria-label="${esc(label)}">`}`;
+  addToast(t, 20_000);
   const input = t.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea")!;
   input.value = text;
   input.focus();
   input.select();
-  input.addEventListener("copy", () => setTimeout(() => toast(`Copied ${label}`), 0));
+  input.addEventListener("copy", () => setTimeout(() => { t.remove(); toast(`Copied ${label}`); }, 0));
   input.addEventListener("keydown", (e) => (e as KeyboardEvent).key === "Escape" && t.remove());
-  t.querySelector("button")!.addEventListener("click", () => t.remove());
-  clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => t.remove(), 20_000);
 }
 
 // The async clipboard needs permission some embedded browsers don't give; the old
@@ -252,28 +252,6 @@ export function confirmAction(o: { title: string; body: string; action: string; 
   d.showModal();
   el("confirm-cancel").focus();
   return new Promise((resolve) => d.addEventListener("close", () => resolve(d.returnValue === "ok"), { once: true }));
-}
-
-// A general dialog: `body` is HTML; `onOpen` wires it up. Resolves with the button's
-// value, or "" when dismissed.
-export function modal(o: { title: string; body: string; actions: string; wide?: boolean; onOpen?: (d: HTMLDialogElement) => void }): Promise<string> {
-  const d = el<HTMLDialogElement>("modal");
-  d.classList.toggle("wide", !!o.wide);
-  d.innerHTML = `<form method="dialog" class="modal-form">
-    <header class="modal-head"><h2>${esc(o.title)}</h2>
-      <button class="btn ghost icon-only" value="" formnovalidate${tip("Close (Esc)", true)}>${icon("x")}</button></header>
-    <div class="modal-body">${o.body}</div>
-    <footer class="modal-foot">${o.actions}</footer>
-  </form>`;
-  // Dismissing buttons don't submit, so Enter in a field presses the main button.
-  for (const b of d.querySelectorAll<HTMLButtonElement>('button[value=""]')) {
-    b.type = "button";
-    b.addEventListener("click", () => d.close(""));
-  }
-  d.returnValue = "";
-  d.showModal();
-  o.onOpen?.(d);
-  return new Promise((resolve) => d.addEventListener("close", () => resolve(d.returnValue), { once: true }));
 }
 
 // ---------------------------------------------------------------- actions --
