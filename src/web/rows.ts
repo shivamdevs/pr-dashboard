@@ -1,9 +1,9 @@
 // One pull request as a row: title and links, review, CI, conversation and next step,
 // a menu of links and copy actions, and a details panel.
 import { groupById, groupsOf, isMine, prById } from "./data";
-import { addToGroupDialog, removeFromGroup } from "./groupui";
+import { addToGroupDialog, dependsOnDialog, movePr, removeFromGroup } from "./groupui";
 import { ago, avatar, badge, copy, esc, help, icon, n, on, plural, tip, when, type Tone } from "./lib";
-import { ciView, mergeView, nextStep, refOf, reviewView, STEPS, type Check, type Group, type PR } from "./model";
+import { ciView, dependencies, mergeView, neededBy, nextStep, refOf, refUrl, reviewView, shortRef, STEPS, type Check, type Group, type PR } from "./model";
 
 export const rows = {
   expanded: new Set<string>(),
@@ -20,21 +20,32 @@ export type RowCtx = {
   /** The group this list belongs to: the menu offers to take the PR out of it. */
   group?: Group;
   selectable?: boolean;
-  stacks: Map<string, PR>;
+  /** Its place in the merge or custom order. */
+  position?: number;
+  /** Offer to move it: the group is in its custom order. */
+  movable?: boolean;
 };
-
-// head branch → PR, per repository, so a PR based on another's branch shows it's stacked.
-export function stackIndex(prs: PR[]): Map<string, PR> {
-  const map = new Map<string, PR>();
-  for (const p of prs) map.set(`${p.repo}\u0000${p.head}`, p);
-  return map;
-}
 
 const gh = (href: string, inner: string, cls = "", tipText = "") =>
   `<a${cls ? ` class="${cls}"` : ""} href="${esc(href)}" target="_blank" rel="noreferrer"${tipText ? tip(tipText) : ""}>${inner}</a>`;
 
 export function branchLink(repo: string, branch: string, owner = "") {
   return gh(`https://github.com/${repo}/tree/${branch.split("/").map(encodeURIComponent).join("/")}`, `<code>${owner ? `${esc(owner)}:` : ""}${esc(branch)}</code>`, "ref", `${repo}: ${branch}`);
+}
+
+// What it depends on (each with whether that has merged) and what depends on it.
+function linkChips(p: PR): string {
+  const on = dependencies(p).map((d) => {
+    const short = shortRef(d.ref, p.repo);
+    const state = d.pr?.state;
+    const why = d.stacked ? `Stacked: based on ${short}'s branch` : `Depends on ${d.ref}`;
+    const now = state === "merged" ? "Merged" : state === "closed" ? "Closed without merging" : state === "open" ? "Still open: merge it first" : "Not loaded";
+    return gh(d.pr?.url ?? refUrl(d.ref), `${icon(state === "merged" ? "check" : state === "closed" ? "conflict" : d.stacked ? "stack" : "needs")}${d.stacked ? "on" : "needs"} ${esc(short)}`,
+      `chip dep dep-${state ?? "unknown"}`, `${why}${d.pr ? `\n${d.pr.title}` : ""}\n${now}`);
+  });
+  const by = neededBy(p);
+  if (by.length) on.push(`<span class="chip dep"${tip(`Depend on this one:\n${by.join("\n")}`)}>needed by ${by.length === 1 ? esc(shortRef(by[0], p.repo)) : n(by.length)}</span>`);
+  return on.join("");
 }
 
 export const stateIcon = (p: PR): [string, Tone, string] =>
@@ -47,7 +58,6 @@ export function prRow(p: PR, ctx: RowCtx): string {
   const step = nextStep(p);
   const open = rows.expanded.has(p.id);
   const picked = rows.selected.has(p.id);
-  const parent = ctx.stacks.get(`${p.repo}\u0000${p.base}`);
   const [si, st, sl] = stateIcon(p);
 
   const profile = (login: string, inner: string, team = false) => (team ? inner : gh(`https://github.com/${login}`, inner));
@@ -80,6 +90,8 @@ export function prRow(p: PR, ctx: RowCtx): string {
   return `<article class="pr${open ? " open" : ""}${picked ? " picked" : ""}${later ? " partial" : ""}" data-id="${esc(p.id)}">
     <div class="pr-title-cell">
       ${ctx.selectable ? `<label class="pick"${tip(picked ? "Deselect" : "Select, to group or copy several")}><input type="checkbox" data-action="select" ${picked ? "checked" : ""} aria-label="Select #${p.number}"></label>` : ""}
+      ${ctx.movable ? `<button class="grip" data-ref="${esc(refOf(p))}"${tip(`Drag to move ${refOf(p)}, or use the up and down arrow keys`, true)}>${icon("grip")}</button>` : ""}
+      ${ctx.position ? `<span class="pos"${tip(`Number ${ctx.position} in this order`)}>${ctx.position}</span>` : ""}
       <span class="state tone-${st}"${tip(sl)}>${icon(si)}</span>
       <div class="pr-text">
         <div class="pr-line">
@@ -94,7 +106,7 @@ export function prRow(p: PR, ctx: RowCtx): string {
           ${!isMine(p) || ctx.everyone ? gh(`https://github.com/${p.author.login}`, `${avatar(p.author.avatar, p.author.login, "", "")}${esc(p.author.login)}`, "who", `${p.author.login}'s profile`) : ""}
           <span class="branch">${icon("branch")}${branchLink(p.repo, p.base)} ← ${branchLink(p.headRepo ?? p.repo, p.head, p.headRepo && p.headRepo !== p.repo ? p.headRepo.split("/")[0] : "")}
             <button class="icon-btn reveal" data-action="copy" data-what="branch"${tip("Copy branch name", true)}>${icon("copy")}</button></span>
-          ${parent ? gh(parent.url, `${icon("stack")}on #${parent.number}`, "chip stack", `Stacked: based on #${parent.number}'s branch (${parent.title})`) : ""}
+          ${linkChips(p)}
           <span${tip(`Opened ${when(p.createdAt)}\nUpdated ${when(p.updatedAt)}${p.pushedAt ? `\nLatest commit ${when(p.pushedAt)}` : ""}`)}>updated ${ago(p.updatedAt)}</span>
           <span class="size"${tip(`${plural(p.files, "file")} changed`)}><span class="add">+${n(p.additions)}</span> <span class="del">−${n(p.deletions)}</span></span>
         </div>
@@ -117,7 +129,7 @@ export function prRow(p: PR, ctx: RowCtx): string {
       ${p.state === "open" && !later ? `<div class="muted small sub">${icon(mv.icon, `tone-${mv.tone}`)}${esc(mv.label)}${p.merge.autoMerge ? " · auto-merge" : ""}</div>` : ""}
     </div>
     <div class="row-actions">
-      <button class="icon-btn" data-action="menu"${ctx.group ? ` data-group="${esc(ctx.group.id)}"` : ""}${tip("Open, copy and group", true)} aria-haspopup="menu">${icon("more")}</button>
+      <button class="icon-btn" data-action="menu"${ctx.group ? ` data-group="${esc(ctx.group.id)}"` : ""}${ctx.movable ? " data-movable" : ""}${tip("Open, copy, group and depend on", true)} aria-haspopup="menu">${icon("more")}</button>
       <button class="expand" data-action="toggle"${tip(open ? "Hide details" : "Show details", true)} aria-expanded="${open}">${icon("chevron")}</button>
     </div>
     ${open ? detail(p) : ""}
@@ -206,7 +218,7 @@ menu.hidden = true;
 document.body.append(menu);
 let menuFor: string | null = null;
 
-function openMenu(button: HTMLElement, p: PR, groupId?: string) {
+function openMenu(button: HTMLElement, p: PR, groupId?: string, movable = false) {
   const item = (a: (typeof ACTIONS)[number]) =>
     a.group === "open"
       ? `<a role="menuitem" href="${esc(openUrl(p, a.key))}" target="_blank" rel="noreferrer">${icon(a.icon)}${esc(a.label)}${icon("external", "dim end")}</a>`
@@ -217,6 +229,11 @@ function openMenu(button: HTMLElement, p: PR, groupId?: string) {
     `<hr>` +
     ACTIONS.filter((a) => a.group === "copy").map(item).join("") +
     `<hr><button role="menuitem" data-action="add-to-group" data-id="${esc(p.id)}">${icon("group")}Add to group…</button>` +
+    `<button role="menuitem" data-action="depends-on" data-id="${esc(p.id)}"${g ? ` data-group="${esc(g.id)}"` : ""}>${icon("needs")}Depends on…</button>` +
+    (g && movable
+      ? `<hr>` + ([["top", "top", "Move to top"], ["up", "up", "Move up"], ["down", "down", "Move down"]] as const)
+          .map(([to, ic, label]) => `<button role="menuitem" data-action="move" data-to="${to}" data-id="${esc(p.id)}" data-group="${esc(g.id)}">${icon(ic)}${label}</button>`).join("") + `<hr>`
+      : "") +
     (g ? `<button role="menuitem" class="danger" data-action="remove-from-group" data-id="${esc(p.id)}" data-group="${esc(g.id)}">${icon("x")}Remove from this group</button>` : "") +
     `<button role="menuitem" data-action="toggle" data-id="${esc(p.id)}">${icon("details")}${rows.expanded.has(p.id) ? "Hide" : "Show"} details</button>`;
   menu.hidden = false;
@@ -272,7 +289,7 @@ on("menu", (t) => {
   const p = rowPr(t);
   if (!p) return;
   if (menuFor === p.id) closeMenu();
-  else openMenu(t, p, t.dataset.group);
+  else openMenu(t, p, t.dataset.group, t.hasAttribute("data-movable"));
 });
 on("copy", (t) => {
   const p = rowPr(t);
@@ -286,6 +303,17 @@ on("add-to-group", (t) => {
   const p = rowPr(t);
   closeMenu();
   if (p) addToGroupDialog([refOf(p)]);
+});
+on("depends-on", (t) => {
+  const p = rowPr(t);
+  closeMenu();
+  if (p) dependsOnDialog(p, groupById(t.dataset.group ?? ""));
+});
+on("move", (t) => {
+  const p = rowPr(t);
+  const g = groupById(t.dataset.group ?? "");
+  closeMenu();
+  if (p && g) movePr(g, refOf(p), t.dataset.to as "top" | "up" | "down");
 });
 on("remove-from-group", (t) => {
   const p = rowPr(t);

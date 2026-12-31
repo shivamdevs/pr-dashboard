@@ -217,6 +217,18 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 .select .i { width: 14px; height: 14px; }
 .select select { border: 0; background: none; padding: 5px 2px; color: var(--ink); cursor: pointer; outline: 0; }
 .select:focus-within { border-color: var(--accent); }
+.grip { border: 0; background: none; padding: 2px 0; height: 22px; color: var(--ink-3); cursor: grab; border-radius: 4px; touch-action: none; }
+.grip:hover { background: var(--hover); color: var(--ink); }
+.is-dragging, .is-dragging * { cursor: grabbing !important; user-select: none; }
+.is-dragging .tip { display: none; }
+.pos { min-width: 18px; text-align: right; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.pr.dragging { opacity: 0.45; }
+.pr.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+.pr.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+.dep-open .i { color: var(--warning); }
+.dep-merged .i { color: var(--good); }
+.dep-closed .i { color: var(--critical); }
+.stacked-on { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--ink-2); }
 .group-tools { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin: 0 0 10px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; }
 .chips:empty { display: none; }
@@ -299,6 +311,8 @@ a.group-name:hover { color: var(--accent); }
 .counts .i { width: 13px; height: 13px; }
 .talk > div { display: flex; align-items: center; gap: 5px; color: var(--ink-2); }
 .talk .muted { display: inline-flex; gap: 5px; align-items: center; }
+.next .badge { white-space: normal; align-items: flex-start; overflow-wrap: anywhere; }
+.next .badge > .i { margin-top: 2px; flex: none; }
 .next .sub { display: inline-flex; align-items: center; gap: 4px; margin: 0; font-size: 12px; }
 .next .sub .i { width: 12px; height: 12px; }
 .row-actions { display: flex; gap: 2px; justify-content: flex-end; }

@@ -5,8 +5,9 @@
 import index from "./web/index.html";
 import { accountSource, GitHubError, listAccounts, rest, restAll, type Account } from "./github";
 import { mcpHandler } from "./mcp";
-import { detailsFor, detailStatus, pullRequests, REF, refOfPr, withDetails, type PrResult, type PrState, type Who } from "./prs";
-import { createGroup, deleteGroup, groups, hostsFile, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
+import { detailsFor, detailStatus, knownPrs, pullRequests, REF, refOfPr, withDetails, type PrResult, type PrState, type Who } from "./prs";
+import { changeNeeds, createGroup, deleteGroup, groups, hostsFile, needs, stateFile, track, tracked, untrack, updateGroup, type GroupPatch } from "./store";
+import { dependents, GROUP_SORTS, linkPrs, sameRef, useLinks, type Links, type PR } from "./web/model";
 
 const PORT = Number(Bun.env.PORT ?? 4280);
 
@@ -109,6 +110,29 @@ async function prsByRefs(refs: string[], fresh = false) {
   return { ...r, fetchedAt: new Date().toISOString() };
 }
 
+// ----------------------------------------------------------- dependencies --
+
+// Work out again what depends on what, from the PRs read so far and the links made here.
+async function relink(): Promise<Links> {
+  const links = linkPrs(knownPrs() as unknown as PR[], await needs());
+  useLinks(() => links);
+  return links;
+}
+
+// Add and remove what a PR depends on. Refuses a circle, which could never merge.
+async function setNeeds(pr: string, patch: { add?: string[]; remove?: string[] }) {
+  const add = patch.add ?? [];
+  if (add.some((r) => sameRef(r, pr))) throw new BadRequest("a pull request can't depend on itself");
+  const drop = new Set((patch.remove ?? []).map((r) => r.toLowerCase()));
+  const kept = (await needs()).filter((n) => !(sameRef(n.pr, pr) && drop.has(n.on.toLowerCase())));
+  const after = dependents(pr, linkPrs(knownPrs() as unknown as PR[], kept));
+  const circle = add.find((r) => after.has(r.toLowerCase()));
+  if (circle) throw new BadRequest(`${circle} already depends on ${pr}, so ${pr} can't depend on it too`);
+  const list = await changeNeeds(pr, patch);
+  await relink();
+  return list;
+}
+
 // ----------------------------------------------------------------- guards --
 
 const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(:\d+)?$/i;
@@ -190,7 +214,7 @@ const repoOf = (r: RawRepo) => ({
 
 // /mcp for agents (Claude and others). Local only, like the API. MCP clients send no
 // Origin; a browser always does, so another site's page is refused, and must send JSON.
-const mcp = mcpHandler({ version: VERSION, prs: fullPrs, byRefs: (refs) => prsByRefs(refs) });
+const mcp = mcpHandler({ version: VERSION, prs: fullPrs, byRefs: (refs) => prsByRefs(refs), relink, setNeeds });
 async function mcpRoute(req: Request) {
   const host = req.headers.get("host") ?? "";
   if (!(await isLocalHost(host))) return json({ error: "not a local request" }, 403);
@@ -319,7 +343,7 @@ const server = Bun.serve({
     },
 
     "/api/groups": {
-      GET: api(async () => json({ groups: await groups() })),
+      GET: api(async () => json({ groups: await groups(), needs: await needs() })),
       POST: api(async (req) => {
         const body = (await req.json()) as Record<string, unknown>;
         const name = text(body.name, "name", 120);
@@ -338,7 +362,10 @@ const server = Bun.serve({
           archived: typeof body.archived === "boolean" ? body.archived : undefined,
           add: refList(body.add, "add"),
           remove: refList(body.remove, "remove"),
+          order: refList(body.order, "order"),
+          sort: text(body.sort, "sort", 20),
         };
+        if (patch.sort !== undefined && !GROUP_SORTS.includes(patch.sort)) throw new BadRequest(`sort is one of ${GROUP_SORTS.join(", ")}`);
         if (patch.name === "") throw new BadRequest("give the group a name");
         const group = await updateGroup(req.params?.id ?? "", patch);
         if (!group) return json({ error: "no such group" }, 404);
@@ -347,6 +374,15 @@ const server = Bun.serve({
       DELETE: api(async (req) => {
         if (!(await deleteGroup(req.params?.id ?? ""))) return json({ error: "no such group" }, 404);
         return json({ groups: await groups() });
+      }),
+    },
+
+    // What a pull request depends on, besides the one its branch is stacked on.
+    "/api/needs": {
+      PATCH: api(async (req) => {
+        const body = (await req.json()) as Record<string, unknown>;
+        const [pr] = refList([body.pr], "pr")!;
+        return json({ needs: await setNeeds(pr, { add: refList(body.add, "add"), remove: refList(body.remove, "remove") }) });
       }),
     },
 

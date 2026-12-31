@@ -29,7 +29,7 @@ export type Account = { login: string; active: boolean; scopes: string; ok: bool
 export type Tracked = { repo: string; account: string; addedAt: string };
 export type Owner = { login: string; kind: "user" | "org" | "shared"; avatar: string | null };
 export type Repo = { name: string; private: boolean; archived: boolean; fork: boolean; pushedAt: string; description: string | null };
-export type Group = { id: string; name: string; description: string; prs: string[]; createdAt: string; updatedAt: string; archived: boolean };
+export type Group = { id: string; name: string; description: string; prs: string[]; createdAt: string; updatedAt: string; archived: boolean; sort?: string };
 export type View = { tone: Tone; icon: string; label: string };
 
 export const isBot = (p: PR) => !!p.author.bot || /\[bot\]$|-bot$/i.test(p.author.login);
@@ -86,12 +86,13 @@ export const STEPS: Record<string, { tone: Tone; icon: string; name: string; ran
   ci: { tone: "critical", icon: "x", name: "Fix CI", rank: 0, help: "At least one check failed on the latest commit." },
   changes: { tone: "critical", icon: "x", name: "Address changes", rank: 1, help: "A reviewer asked for changes." },
   threads: { tone: "serious", icon: "thread", name: "Resolve threads", rank: 2, help: "Review threads are still open." },
-  ready: { tone: "good", icon: "check", name: "Merge it", rank: 2, help: "Approved, checks pass and GitHub says it can merge." },
+  ready: { tone: "good", icon: "check", name: "Merge it", rank: 2, help: "Approved, checks pass, GitHub says it can merge, and nothing it depends on is still open." },
   request: { tone: "serious", icon: "dot", name: "Request a review", rank: 3, help: "A review is required but nobody has been asked yet." },
   behind: { tone: "warning", icon: "dot", name: "Update branch", rank: 3, help: "The base branch moved on and the rules want the branch up to date." },
   running: { tone: "warning", icon: "clock", name: "Wait for CI", rank: 4, help: "Checks are still running or queued." },
   review: { tone: "warning", icon: "dot", name: "Waiting for review", rank: 5, help: "Reviewers have been asked; nothing to do until they answer." },
   blocked: { tone: "warning", icon: "dot", name: "Blocked by rules", rank: 5, help: "Branch protection blocks the merge for a reason GitHub doesn't name here." },
+  after: { tone: "warning", icon: "hourglass", name: "Merge others first", rank: 5, help: "Ready, but it depends on a pull request that hasn't merged yet: the one its branch is stacked on, or one you added with Depends on." },
   draft: { tone: "neutral", icon: "draft", name: "Draft", rank: 6, help: "Still a draft; mark it ready for review when it is." },
   checking: { tone: "neutral", icon: "clock", name: "GitHub is checking", rank: 7, help: "GitHub hasn't worked out yet whether it can merge." },
   loading: { tone: "neutral", icon: "clock", name: "Loading", rank: 8, help: "Its review, CI and merge state are on their way." },
@@ -115,12 +116,18 @@ export function nextStep(p: PR): Step {
   if (p.merge.status === "BEHIND") return s("behind");
   if (p.merge.status === "BLOCKED") return s("blocked");
   if (p.merge.status === "UNKNOWN" || !p.merge.status) return s("checking");
-  return s("ready", p.merge.autoMerge ? "Auto-merge on" : "Merge it");
+  if (p.merge.autoMerge) return s("ready", "Auto-merge on");
+  const first = blockers(p);
+  if (first.length) return s("after", `Merge ${first.length === 1 ? shortRef(first[0].ref, p.repo) : `${first.length} others`} first`);
+  return s("ready");
 }
 
 // "Needs you": something to do on the author's side, not waiting on someone else.
 const YOURS = new Set(["conflicts", "ci", "changes", "threads", "request", "behind", "ready"]);
 export const needsYou = (p: PR) => p.state === "open" && YOURS.has(nextStep(p).key);
+
+// Nothing to do on the author's side until someone or something else moves.
+export const WAITING = ["review", "running", "blocked", "checking", "after"];
 
 // ------------------------------------------------------------- references --
 
@@ -141,6 +148,99 @@ export function parseRefs(text: string): { refs: string[]; bad: string[] } {
   }
   return { refs, bad };
 }
+
+// "#12" beside a PR of the same repository, else "web#12".
+export const shortRef = (ref: string, besideRepo = "") => {
+  const [repo, number] = ref.split("#");
+  return sameRef(repo, besideRepo) ? `#${number}` : `${repo.split("/")[1]}#${number}`;
+};
+
+// ------------------------------------------------------------ dependencies --
+
+// `pr` should merge after `on`: a link the user (or an agent) made.
+export type Need = { pr: string; on: string };
+// What a PR depends on. `stacked` ones come from its branch: its base is that PR's head.
+export type Dependency = { ref: string; pr?: PR; stacked: boolean };
+export type Links = { of: Map<string, Dependency[]>; neededBy: Map<string, string[]> };
+
+// Branches many PRs target. A PR from one of them (dev into main) is a release, not the
+// bottom of a stack made of everything that targets dev.
+const SHARED = /^(main|master|trunk|develop|development|dev|staging|stage|production|prod|release|next|test|qa|gh-pages)$|^releases?[/-]/i;
+
+export function linkPrs(prs: Iterable<PR>, needs: Need[]): Links {
+  const byRef = new Map<string, PR>();
+  const byHead = new Map<string, PR>();
+  for (const p of prs) {
+    byRef.set(refOf(p).toLowerCase(), p);
+    // A fork's branch isn't one another PR here can be based on.
+    if (SHARED.test(p.head) || (p.headRepo && !sameRef(p.headRepo, p.repo))) continue;
+    const k = `${p.repo.toLowerCase()} ${p.head}`;
+    const had = byHead.get(k);
+    if (!had || (p.state === "open" && had.state !== "open") || (p.state === had.state && p.updatedAt > had.updatedAt)) byHead.set(k, p);
+  }
+  const of = new Map<string, Dependency[]>();
+  const neededBy = new Map<string, string[]>();
+  const add = (pr: string, d: Dependency) => {
+    const k = pr.toLowerCase();
+    const have = of.get(k) ?? [];
+    if (sameRef(d.ref, pr) || have.some((x) => sameRef(x.ref, d.ref))) return;
+    of.set(k, [...have, d]);
+    neededBy.set(d.ref.toLowerCase(), [...(neededBy.get(d.ref.toLowerCase()) ?? []), pr]);
+  };
+  for (const p of byRef.values()) {
+    const on = byHead.get(`${p.repo.toLowerCase()} ${p.base}`);
+    if (on) add(refOf(p), { ref: refOf(on), pr: on, stacked: true });
+  }
+  for (const n of needs) add(n.pr, { ref: n.on, pr: byRef.get(n.on.toLowerCase()), stacked: false });
+  return { of, neededBy };
+}
+
+// The page and the server each say where the links between the PRs they know come from.
+let links: () => Links = () => ({ of: new Map(), neededBy: new Map() });
+export const useLinks = (fn: () => Links) => (links = fn);
+export const dependencies = (p: PR) => links().of.get(refOf(p).toLowerCase()) ?? [];
+export const neededBy = (p: PR) => links().neededBy.get(refOf(p).toLowerCase()) ?? [];
+// Still open, so this one waits. One closed without merging doesn't hold it up.
+export const blockers = (p: PR) => (p.state === "open" ? dependencies(p).filter((d) => d.pr?.state === "open") : []);
+
+// Everything that depends on `ref`, directly or through others.
+export function dependents(ref: string, l: Links = links()): Set<string> {
+  const out = new Set<string>();
+  const next = [ref.toLowerCase()];
+  while (next.length) {
+    for (const r of l.neededBy.get(next.pop()!) ?? []) {
+      const k = r.toLowerCase();
+      if (!out.has(k)) {
+        out.add(k);
+        next.push(k);
+      }
+    }
+  }
+  return out;
+}
+
+// Dependencies first; PRs that don't depend on each other keep the order they came in.
+export function mergeOrder(prs: PR[]): PR[] {
+  const out: PR[] = [];
+  let left = [...prs];
+  while (left.length) {
+    const waiting = new Set(left.map((p) => refOf(p).toLowerCase()));
+    // If they go round in a circle, take the first one.
+    const next = left.find((p) => !dependencies(p).some((d) => waiting.has(d.ref.toLowerCase()))) ?? left[0];
+    out.push(next);
+    left = left.filter((p) => p !== next);
+  }
+  return out;
+}
+
+// How a group's page can order its PRs, besides the pull request list's own sorts.
+export const LIST_SORTS = ["attention", "updated", "created", "number", "size"];
+export const GROUP_SORTS = ["merge", "custom", ...LIST_SORTS];
+export const groupSort = (g: Group, prs: PR[]) => {
+  if (g.sort && GROUP_SORTS.includes(g.sort)) return g.sort;
+  const inside = new Set(g.prs.map((r) => r.toLowerCase()));
+  return prs.some((p) => dependencies(p).some((d) => inside.has(d.ref.toLowerCase()))) ? "merge" : "attention";
+};
 
 // -------------------------------------------------------------- group state --
 
@@ -174,7 +274,7 @@ export function groupStats(g: Group, find: (ref: string) => PR | undefined, load
   const failing = steps.filter((s) => ["ci", "conflicts", "changes"].includes(s.key)).length;
   const needYou = open.filter(needsYou).length;
   const ready = steps.filter((s) => s.key === "ready").length;
-  const waiting = steps.filter((s) => ["review", "running", "blocked", "checking"].includes(s.key)).length;
+  const waiting = steps.filter((s) => WAITING.includes(s.key)).length;
   const meant = g.prs.length - closed;
   const progress = meant ? merged / meant : 0;
   let status: View;

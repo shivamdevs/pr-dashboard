@@ -6,7 +6,7 @@ import {
 import { avatar, el, esc, help, icon, n, on, plural, tip, setHtml } from "../lib";
 import { nextStep, refOf, STEPS, type PR } from "../model";
 import { current, setQuery, type Route } from "../router";
-import { bulkBar, prRow, rows, stackIndex } from "../rows";
+import { bulkBar, prRow, rows } from "../rows";
 
 const collapsed = new Set<string>(JSON.parse(localStorage.getItem("collapsed") ?? "[]"));
 let panelOpen = false;
@@ -167,7 +167,6 @@ function renderList(f: Filters, prs: PR[], loaded: boolean, total: number) {
       ${total ? `<button class="btn" data-action="clear-filters">${icon("x")}Clear filters</button>` : ""}</div>`);
     return;
   }
-  const stacks = stackIndex(list(key(f)).prs);
   setHtml(box, sections(f, prs)
     .map((s) => {
       const shut = collapsed.has(s.key);
@@ -181,7 +180,7 @@ function renderList(f: Filters, prs: PR[], loaded: boolean, total: number) {
           ${title}<span class="count">${n(s.items.length)}</span>
         </header>
         ${shut ? "" : `<div class="cols"><span>Pull request</span><span>Review</span><span>CI</span><span>Conversation</span><span>Next step</span><span></span></div>
-        ${s.items.map((p) => prRow(p, { everyone: f.who === "all", showRepo: f.by !== "repo", selectable: true, stacks })).join("")}`}
+        ${s.items.map((p) => prRow(p, { everyone: f.who === "all", showRepo: f.by !== "repo", selectable: true })).join("")}`}
       </section>`;
     })
     .join(""));

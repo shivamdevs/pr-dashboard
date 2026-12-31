@@ -3,7 +3,7 @@
 import { loadRefs, prByRef, showing, store, want } from "../data";
 import { hiddenBy, prsHref, QUICK, savedFilters, saveFilters } from "../filters";
 import { age, ago, badge, days, el, esc, help, icon, n, on, plural, tip, setHtml } from "../lib";
-import { ciView, groupStats, needsYou, nextStep, STEPS, type PR } from "../model";
+import { ciView, groupStats, needsYou, nextStep, STEPS, WAITING, type PR } from "../model";
 import { groupCard } from "./groups";
 
 const requested = QUICK.find((q) => q.key === "requested")!.test;
@@ -50,7 +50,7 @@ export const overviewPage = {
     const asks = all.filter((p) => requested(p, store.me) && !p.draft).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
     const ready = mine.filter((p) => nextStep(p).key === "ready");
     const failing = mine.filter((p) => ciView(p).label === "Failing");
-    const waitingKeys = ["review", "running", "blocked", "checking"];
+    const waitingKeys = WAITING;
     const waiting = mine.filter((p) => waitingKeys.includes(nextStep(p).key));
 
     const stat = (o: { label: string; value: number; iconName: string; tone: string; href: string; helpText: string; loading?: boolean }) =>
@@ -63,9 +63,9 @@ export const overviewPage = {
       <div class="stats">
         ${stat({ label: "Needs you", value: you.length, iconName: "bolt", tone: "serious", href: prsHref({ quick: "you" }), helpText: "Your open PRs with something for you to do: fix CI or conflicts, answer reviews, update the branch, request a review, or merge." })}
         ${stat({ label: "Asks for your review", value: asks.length, iconName: "eye", tone: "warning", href: prsHref({ who: "all", quick: "requested" }), helpText: "Open PRs where one of your accounts is a requested reviewer. Requests to a team aren't counted.", loading: !allE.loaded })}
-        ${stat({ label: "Ready to merge", value: ready.length, iconName: "check", tone: "good", href: prsHref({ quick: "ready" }), helpText: "Approved, checks pass, and GitHub says it can merge." })}
+        ${stat({ label: "Ready to merge", value: ready.length, iconName: "check", tone: "good", href: prsHref({ quick: "ready" }), helpText: "Approved, checks pass, GitHub says it can merge, and nothing it depends on is still open." })}
         ${stat({ label: "CI failing", value: failing.length, iconName: "x", tone: "critical", href: prsHref({ quick: "failing" }), helpText: "A check failed on the latest commit. Re-runs replace earlier runs, so a fixed flake doesn't count." })}
-        ${stat({ label: "Waiting on others", value: waiting.length, iconName: "hourglass", tone: "neutral", href: prsHref({ step: waitingKeys }), helpText: "Waiting for a review, for CI, or for GitHub; nothing for you to do yet." })}
+        ${stat({ label: "Waiting on others", value: waiting.length, iconName: "hourglass", tone: "neutral", href: prsHref({ step: waitingKeys }), helpText: "Waiting for a review, for CI, for GitHub, or for a pull request they depend on; nothing for you to do yet." })}
         ${stat({ label: "Merged this week", value: merged.length, iconName: "merged", tone: "merged", href: prsHref({ state: "merged" }), helpText: "Your PRs merged in the last 7 days.", loading: !mergedE.loaded })}
       </div>
 
