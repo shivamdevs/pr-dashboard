@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # prm — pull-request dashboard for every gh account, at http://localhost:4280
 #
-#   prm up              start the newest release in the background (the default)
-#   prm update          move to the newest release and restart
+#   prm up [WHAT]       run it in the background (the default). Running something else already
+#                       (main, a folder)? It switches; tracked repositories and groups stay.
+#   prm update          move to the newest release, from whatever is running, and restart
 #   prm down            stop it (tracked repositories and groups are kept)
 #   prm restart         stop and start again
 #   prm open            start it if needed, and open it in the browser
@@ -10,9 +11,10 @@
 #   prm version         the version that is running
 #   prm logs [-f]       show (or follow) its output
 #
-#   PRM_SOURCE=WHAT     what to run (default github.com/shivamdevs/pr-dashboard@release:latest).
-#                       A folder runs that checkout instead, e.g. PRM_SOURCE=. prm up while
-#                       working on it; another alm serve address pins a tag, branch or PR.
+#   WHAT is a branch, tag or pull request (prm up main, prm up v0.6.0, prm up pr:12), a
+#   folder (prm up .), release for the newest release (the default), or any alm serve address.
+#
+#   PRM_SOURCE=WHAT     the same, for every command (default: the newest release)
 #   PRM_PORT=N          serve on another port (default 4280)
 #   PRM_HOST=NAME       also serve it at https://NAME through `alm proxy` (default pr.git;
 #                       empty turns it off)
@@ -26,8 +28,18 @@
 # alm:complete logs: -f[Follow]
 set -euo pipefail
 
+die() { echo "prm: $*" >&2; exit 1; }
 REPO=github.com/shivamdevs/pr-dashboard
-SOURCE=${PRM_SOURCE:-$REPO@release:latest}
+# What to run, as alm serve takes it: a folder, or a repo address with a ref.
+source_for() {
+  case "$1" in
+    ''|release|latest) echo "$REPO@release:latest" ;;
+    .|..|/*|./*|../*) [ -d "$1" ] || die "no such folder: $1"; (cd "$1" && pwd -P) ;;
+    *://*|*@*|*.*/*/*) echo "$1" ;;
+    *) echo "$REPO@$1" ;;
+  esac
+}
+SOURCE=$(source_for "${PRM_SOURCE:-}")
 PORT=${PRM_PORT:-4280}
 NAME=prm
 URL=http://localhost:$PORT
@@ -37,7 +49,6 @@ STATE=$CONFIG/state.json
 INSTANCE=${XDG_CONFIG_HOME:-$HOME/.config}/alm/serve/instances/$NAME.env
 
 usage() { awk 'NR > 1 { if (/^# alm:/) exit; sub(/^# ?/, ""); print }' "$0"; }
-die() { echo "prm: $*" >&2; exit 1; }
 serve() { alm serve "$@"; }
 health() { curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null; }
 answering() { health >/dev/null; }
@@ -53,15 +64,19 @@ allow_host() {
   grep -qxF "$HOST" "$CONFIG/hosts" 2>/dev/null || echo "$HOST" >>"$CONFIG/hosts"
 }
 
-# Is the known instance running what $SOURCE asks for? A folder must be the same
-# folder; a repo address must be one of alm's checkouts.
-same_source() {
-  local dir
-  dir=$(alm serve ls -a --json | jq -r --arg n "$NAME" '.[] | select(.name == $n) | .dir')
-  [ -n "$dir" ] || return 1
-  if local_source; then [ "$dir" = "$(cd "$SOURCE" && pwd -P)" ]
-  else case "$dir" in "$HOME/.local/share/alm/serve/"*) return 0 ;; *) return 1 ;; esac
-  fi
+# What alm has for prm: a folder's path, or a repo address with its ref.
+current_source() {
+  alm serve ls -a --json | jq -r --arg n "$NAME" --arg repos "$HOME/.local/share/alm/serve/" \
+    '.[] | select(.name == $n) | if (.dir | startswith($repos)) then .source else .dir end'
+}
+same_source() { [ "$(current_source)" = "$SOURCE" ]; }
+# Unless told what to run, stay on what prm runs now.
+keep_source() { if [ -z "${PRM_SOURCE:-}" ] && known; then SOURCE=$(current_source); fi; }
+
+launch() {
+  local args=(start "$1" --name "$NAME" --port "$PORT" --yes --wait 60)
+  if has_proxy; then args+=(--proxy "$HOST"); fi
+  serve "${args[@]}"
 }
 
 up() {
@@ -69,14 +84,20 @@ up() {
   command -v gh >/dev/null || die "gh not found"
   command -v jq >/dev/null || die "jq not found"
   allow_host
+  local before=
   if known && ! same_source; then
-    echo "prm: switching to $SOURCE"
-    serve rm "$NAME" >/dev/null
+    before=$(current_source)
+    echo "prm: switching from $before to $SOURCE"
+    # Not rm: after that, alm starts the next version from the old one's checkout.
+    serve stop "$NAME" >/dev/null || true
   fi
   if answering; then echo "prm $(version) is running → $URL"; return 0; fi
-  local args=(start "$SOURCE" --name "$NAME" --port "$PORT" --yes --wait 60)
-  has_proxy && args+=(--proxy "$HOST")
-  serve "${args[@]}"
+  if ! launch "$SOURCE"; then
+    [ -n "$before" ] || die "couldn't start $SOURCE"
+    echo "prm: couldn't start $SOURCE; going back to $before" >&2
+    launch "$before" || die "couldn't start $before either (prm logs)"
+    exit 1
+  fi
   if has_proxy; then u=$(alm proxy url "$NAME" 2>/dev/null) && URL=$u; fi
   answering && echo "prm $(version) → $URL"
 }
@@ -85,7 +106,9 @@ version() { health | jq -r '.version // "unknown"' 2>/dev/null || echo "not runn
 
 case "${1:-up}" in
   -h|--help|help) usage ;;
-  up|start) up ;;
+  up|start)
+    if [ -n "${2:-}" ]; then SOURCE=$(source_for "$2"); fi
+    up ;;
   update|pull)
     if known && same_source && ! local_source; then
       before=$(version)
@@ -96,14 +119,16 @@ case "${1:-up}" in
   down|stop)
     if known; then serve stop "$NAME"; else echo "prm is not running"; fi ;;
   restart)
+    keep_source
     if known && same_source; then serve restart "$NAME"; else up; fi ;;
   open)
+    keep_source
     up
     open "$URL" 2>/dev/null || xdg-open "$URL" ;;
   version) version ;;
   status)
     if answering; then echo "prm $(version) is running → $URL"; else echo "prm is stopped (prm up)"; fi
-    echo "runs $SOURCE"
+    if known; then echo "runs $(current_source)"; fi
     if [ -s "$STATE" ] && command -v jq >/dev/null; then
       echo "tracking $(jq '.tracked | length' "$STATE") repositories and $(jq '.groups // [] | length' "$STATE") groups ($STATE):"
       jq -r '.tracked[] | "  \(.repo)  (as \(.account))"' "$STATE"
