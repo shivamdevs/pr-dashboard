@@ -1,21 +1,24 @@
-// Three directions for the overhaul, on the dashboard's own data and rules:
-//   a  Inbox    icon rail, list on the left, the open PR on the right
-//   b  Table    top bar, saved views, one sortable table, a page per PR
-//   c  Changes  a panel of groups, each group drawn as a merge line
+// The overhaul, second round: one app from the pages picked in the first.
+//   /              every group as a merge line, with its next action
+//   /prs           the table: views, filters, bulk actions
+//   /groups        the groups, and /groups/<id> one group's merge order
+// A PR opens beside whichever list it was clicked in (?pr=owner/repo#1).
 import { esc, icon } from "../src/web/lib";
 import { ago, age, plural } from "../src/web/format";
 import {
   ciView, dependencies, dependents, groupStats, isBot, linkPrs, mergeOrder, neededBy, needsYou, nextStep, refOf, reviewView, sameRef, shortRef, useLinks, WAITING,
-  type Group, type Links, type Need, type PR,
+  type Group, type Links, type Need, type PR, type Tracked,
 } from "../src/web/model";
 
-type Opt = "a" | "b" | "c";
 type Mode = "live" | "loading" | "partial" | "down" | "clear";
+type Running = { repo: string; branch: string; kind: string; name: string; state: string; url: string; behind: number };
 const $ = <T extends HTMLElement>(q: string) => document.querySelector(q) as T;
+const $$ = (q: string) => [...document.querySelectorAll<HTMLElement>(q)];
+const saved = (k: string, d: string) => localStorage.getItem(`mock-${k}`) ?? d;
 const S = {
-  prs: [] as PR[], groups: [] as Group[], needs: [] as Need[], at: "", error: "", ready: false,
-  mode: "live" as Mode, sort: "attention", dir: 1, picked: new Set<string>(), closed: new Set<string>(["held", "drafts"]),
-  menu: "", q: "",
+  mine: [] as PR[], all: [] as PR[], refs: [] as PR[], groups: [] as Group[], needs: [] as Need[], tracked: [] as Tracked[], me: [] as string[], running: [] as Running[],
+  merged: null as number | null, at: "", error: "", ready: false, busy: 0, allLoaded: false, mode: "live" as Mode,
+  sort: "attention", dir: 1, picked: new Set<string>(), menu: "", drafts: saved("drafts", "1") === "1", bots: saved("bots", "0") === "1", archived: false, drag: "",
 };
 let links: Links = { of: new Map(), neededBy: new Map() };
 useLinks(() => links);
@@ -23,373 +26,447 @@ useLinks(() => links);
 // ------------------------------------------------------------------- data --
 
 const get = async (path: string) => {
-  const r = await fetch(path);
-  const body = await r.json();
-  if (!r.ok) throw new Error(body.error ?? r.statusText);
-  return body;
+  S.busy++; busy();
+  try {
+    const r = await fetch(path), body = await r.json();
+    if (!r.ok) throw new Error(body.error ?? r.statusText);
+    return body;
+  } finally { S.busy--; busy(); }
 };
+const busy = () => $("#busy")?.classList.toggle("on", S.busy > 0);
+let known = new Map<string, PR>();
+const relink = () => {
+  known = new Map();
+  for (const p of [...S.all, ...S.refs, ...S.mine]) { const k = refOf(p).toLowerCase(), had = known.get(k); if (!had || had.partial || !p.partial) known.set(k, p); }
+  links = linkPrs(known.values(), S.needs);
+};
+const find = (ref: string) => known.get(ref.toLowerCase());
+const refsUrl = (refs: string[]) => `/api/prs/refs?refs=${encodeURIComponent(refs.join(","))}`;
+// Lists first; review, CI and merge state for the ones still missing them follow.
+async function fill(prs: PR[]) {
+  const left = prs.filter((p) => p.partial).map(refOf);
+  for (let i = 0; i < left.length; i += 40) {
+    const got = (await get(refsUrl(left.slice(i, i + 40)))).prs as PR[];
+    S.refs = [...S.refs.filter((p) => !got.some((x) => sameRef(refOf(x), refOf(p)))), ...got];
+    relink(); render();
+  }
+}
 async function load() {
   try {
     const [open, g] = await Promise.all([get("/api/prs?state=open&who=mine"), get("/api/groups")]);
-    S.groups = g.groups; S.needs = g.needs ?? [];
-    const have = new Set(open.prs.map((p: PR) => refOf(p).toLowerCase()));
-    const refs = [...new Set(S.groups.filter((x) => !x.archived).flatMap((x) => x.prs))].filter((r) => !have.has(r.toLowerCase()));
-    const rest = refs.length ? (await get(`/api/prs/refs?refs=${encodeURIComponent(refs.join(","))}`)).prs : [];
-    S.prs = [...open.prs, ...rest]; S.at = open.fetchedAt; S.error = "";
-  } catch (e) { S.error = (e as Error).message; }
-  links = linkPrs(S.prs, S.needs);
-  S.ready = true;
-  render();
+    Object.assign(S, { mine: open.prs, tracked: open.tracked, me: open.me, at: open.fetchedAt, groups: g.groups, needs: g.needs ?? [], error: "", ready: true });
+    relink(); render();
+    const refs = [...new Set(S.groups.filter((x) => !x.archived).flatMap((x) => x.prs))].filter((r) => !find(r));
+    if (refs.length) { S.refs = (await get(refsUrl(refs))).prs; relink(); render(); }
+    fill(S.mine);
+    get("/api/prs?state=merged&who=mine").then((r) => { S.merged = r.prs.filter((p: PR) => Date.now() - +new Date(p.mergedAt!) < 7 * 864e5).length; render(); }).catch(() => {});
+    get("/api/running").then((r) => { S.running = r; render(); }).catch(() => {});
+    get("/api/prs?state=open&who=all").then((r) => { S.all = r.prs; S.allLoaded = true; relink(); render(); if (route().q.get("who") === "all") fill(S.all); }).catch(() => {});
+  } catch (e) { S.error = (e as Error).message; S.ready = true; render(); }
 }
-const mine = () => S.prs.filter((p) => p.state === "open" && !isBot(p) && (S.mode !== "partial" || !/documentation|rekori/.test(p.repo)));
-const open = () => (S.mode === "clear" ? mine().filter((p) => !needsYou(p)) : mine());
-const find = (ref: string) => S.prs.find((p) => sameRef(refOf(p), ref));
+const live = (p: PR) => find(refOf(p)) ?? p;
+const shown = (p: PR) => (S.drafts || !p.draft) && (S.bots || !isBot(p)) && (S.mode !== "partial" || !/documentation|rekori/.test(p.repo));
+const own = () => S.mine.map(live).filter((p) => p.state === "open" && shown(p)).filter((p) => S.mode !== "clear" || !needsYou(p));
+const everyone = () => S.all.map(live).filter((p) => p.state === "open" && shown(p));
+// Someone else's PR that asks one of your accounts for a review.
+const asked = () => (S.mode === "clear" ? [] : everyone().filter((p) => !S.me.includes(p.author.login) && p.review.requested.some((r) => S.me.includes(r.name))));
 const active = () => S.groups.filter((g) => !g.archived);
 const groupsOf = (p: PR) => active().filter((g) => g.prs.some((r) => sameRef(r, refOf(p))));
 const stats = (g: Group) => groupStats(g, find, false);
 const unblocks = (p: PR) => [...dependents(refOf(p))].filter((r) => find(r)?.state === "open").length;
 const short = (g: Group) => { const [x, ...rest] = g.name.split(" · "); return x.length < 4 && rest.length ? rest.join(" · ") : x; };
 const about = (g: Group) => (g.name.startsWith(short(g)) ? g.name.slice(short(g).length).replace(/^ · /, "") : "");
+const inOrder = (g: Group) => { const s = stats(g).prs; return g.sort === "custom" ? s : [...s.filter((p) => p.state !== "open"), ...mergeOrder(s.filter((p) => p.state === "open"))]; };
+const urls = (refs: string[]) => refs.map((r) => `- https://github.com/${r.replace("#", "/pull/")}`).join("\n");
 
-// Corev's words for the same steps, so moving over later needs no relearning.
+// ------------------------------------------------------------------ state --
+
+const isMine = (p: PR) => S.me.includes(p.author.login);
+// Every check that ended badly was cancelled: nothing in the code failed.
+const cancelled = (p: PR) => ciView(p).label === "Failing" && !p.ci.counts.fail && p.ci.counts.cancelled > 0;
 const WORDS: Record<string, string> = { conflicts: "Fix conflicts", ready: "Merge it", review: "Wait for review", draft: "Finish the draft" };
-const step = (p: PR) => { const s = nextStep(p); return { ...s, label: s.label === "Auto-merge on" ? s.label : WORDS[s.key] ?? s.label }; };
+const step = (p: PR) => {
+  const s = nextStep(p);
+  if (asked().includes(p)) return { ...s, key: "asked", tone: "serious", icon: "eye", label: "Review it", rank: 1 };
+  if (s.key === "ci" && cancelled(p)) return { ...s, tone: "warning", icon: "refresh", label: "Re-run cancelled checks" };
+  return { ...s, label: s.label === "Auto-merge on" ? s.label : (WORDS[s.key] ?? s.label).replace(/^Merge [\w.-]+#/, "Merge #") };
+};
+const yours = (p: PR) => (isMine(p) ? needsYou(p) : step(p).key === "asked");
 const DO: Record<string, [string, string]> = {
-  conflicts: ["Fix conflicts", "/conflicts"], ci: ["See failing checks", "/checks"], changes: ["See the review", "/files"], threads: ["Answer threads", "/files"],
-  ready: ["Merge", ""], request: ["Ask for a review", ""], behind: ["Update branch", ""], running: ["See checks", "/checks"], review: ["Open", ""],
-  blocked: ["See why", ""], after: ["Open", ""], draft: ["Open", ""], checking: ["Open", ""], loading: ["Open", ""], done: ["Open", ""],
+  conflicts: ["Fix conflicts", "/conflicts"], ci: ["See checks", "/checks"], changes: ["See the review", "/files"], threads: ["Answer threads", "/files"],
+  ready: ["Merge", ""], request: ["Ask for a review", ""], behind: ["Update branch", ""], running: ["See checks", "/checks"], asked: ["Review", "/files"], blocked: ["See why", ""],
 };
 const byNeed = (a: PR, b: PR) => step(a).rank - step(b).rank || unblocks(b) - unblocks(a) || b.updatedAt.localeCompare(a.updatedAt);
-// What frees the most other work comes first, then the most pressing.
 const byImpact = (a: PR, b: PR) => unblocks(b) - unblocks(a) || byNeed(a, b);
-const sections = () => {
-  const all = open(), k = (p: PR) => step(p).key;
-  return [
-    { id: "now", name: "Do now", prs: all.filter(needsYou).sort(byImpact), empty: "Nothing needs you right now." },
-    { id: "others", name: "Waiting on others", prs: all.filter((p) => WAITING.includes(k(p)) && k(p) !== "after").sort(byNeed), empty: "" },
-    { id: "held", name: "Held by another PR", prs: mergeOrder(all.filter((p) => k(p) === "after")), empty: "" },
-    { id: "drafts", name: "Drafts", prs: all.filter((p) => k(p) === "draft"), empty: "" },
-  ].filter((s) => s.prs.length || s.empty);
-};
-
-// ---------------------------------------------------------------- routing --
-
-const route = () => {
-  const [o = "a", page = "", ...rest] = location.pathname.split("/").filter(Boolean).map(decodeURIComponent);
-  const q = new URLSearchParams(location.search);
-  return { o: (["a", "b", "c"].includes(o) ? o : "a") as Opt, page, arg: rest.join("/"), q };
-};
-const url = (o: Opt, page = "", arg = "", q: Record<string, string> = {}) => {
-  const s = new URLSearchParams(Object.entries(q).filter(([, v]) => v)).toString();
-  return "/" + [o, page, ...arg.split("/")].filter(Boolean).map(encodeURIComponent).join("/") + (s ? `?${s}` : "");
-};
-const prUrl = (p: PR) => {
-  const r = route(), ref = refOf(p);
-  if (r.o === "b") return url("b", "pr", ref);
-  if (r.o === "a") return url("a", r.page, r.arg, { pr: ref });
-  return url("c", r.page, r.arg, { pr: ref });
-};
-const go = (to: string, replace = false) => { history[replace ? "replaceState" : "pushState"](null, "", to); S.menu = ""; render(); };
-
-// ----------------------------------------------------------------- pieces --
-
-const tipA = (t: string) => ` data-tip="${esc(t)}" aria-label="${esc(t)}"`;
-const a = (href: string, body: string, cls = "", more = "") => `<a href="${esc(href)}" class="${cls}"${more}>${body}</a>`;
-const out = (href: string, body: string, cls = "", more = "") => a(href, body, cls, ` target="_blank" rel="noreferrer"${more}`);
-const chip = (p: PR) => { const s = step(p); return `<span class="step ${s.tone}" title="${esc(s.label)}">${icon(s.icon)}<span>${esc(s.label.replace(/^Merge [\w.-]+#/, "Merge #"))}</span></span>`; };
-const title = (p: PR) => esc(p.title.replace(/\s*\(v[\d.]+\)$/, ""));
-const who = (src: string | null, login: string, tone = "") =>
-  `<span class="ava ${tone}"${tipA(login)}>${src ? `<img src="${esc(src)}" alt="" loading="lazy" />` : esc(login[0].toUpperCase())}</span>`;
-const people = (p: PR) => {
-  const seen = new Map<string, string>();
-  for (const r of p.review.reviews) seen.set(r.login, who(r.avatar, `${r.login}: ${r.state.toLowerCase().replaceAll("_", " ")}`, r.state === "APPROVED" ? "good" : r.state === "CHANGES_REQUESTED" ? "critical" : ""));
-  for (const r of p.review.requested) if (!seen.has(r.name)) seen.set(r.name, who(r.avatar, `${r.name}: asked`));
-  return `<span class="avas">${[...seen.values()].slice(0, 3).join("")}</span>`;
-};
-// "Passed" only when something ran; a run where every check was skipped says so.
 const ci = (p: PR) => {
   const v = ciView(p), c = p.ci.counts;
   if (v.label === "Passing" && !c.pass) return { ...v, tone: "neutral", icon: "minus", label: "No checks ran" };
+  if (cancelled(p)) return { ...v, tone: "warning", icon: "cancel", label: "Cancelled" };
   return v;
 };
 const ciText = (p: PR) => {
   const c = p.ci.counts;
   return [c.fail && `${c.fail} failed`, c.pending && `${c.pending} running`, c.pass && `${c.pass} passed`, c.cancelled && `${c.cancelled} cancelled`, c.skip && `${c.skip} skipped`].filter(Boolean).join(", ") || "No checks";
 };
-const mark = (v: { tone: string; icon: string; label: string }, t = v.label) => `<span class="mark ${v.tone}"${tipA(t)}>${icon(v.icon)}</span>`;
-const freed = (p: PR) => { const n = unblocks(p); return n ? `<span class="frees"${tipA(`${plural(n, "PR")} can't merge until this one does`)}>${icon("layers")}${n}</span>` : ""; };
-const act = (p: PR, cls = "") => {
-  const s = step(p), [label, path] = DO[s.key] ?? ["Open", ""];
-  return out(p.url + path, `${esc(label)}${icon("external")}`, `btn ${cls} ${needsYou(p) ? "primary" : ""}`, tipA(`${label} on GitHub`));
+
+// ---------------------------------------------------------------- routing --
+
+const route = () => {
+  const [page = "", ...rest] = location.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  return { page, id: rest.join("/"), q: new URLSearchParams(location.search) };
 };
-const bar = (g: Group) => { const s = stats(g), meant = g.prs.length - s.closed; return `<span class="bar"${tipA(`${s.merged} of ${meant} merged`)}><i style="width:${s.progress * 100}%"></i></span><span class="num">${s.merged}/${meant}</span>`; };
+// This page's address with some of its query changed; an empty value drops the key.
+const here = (patch: Record<string, string>, path = location.pathname) => {
+  const q = new URLSearchParams(path === location.pathname ? location.search : "");
+  for (const [k, v] of Object.entries(patch)) v ? q.set(k, v) : q.delete(k);
+  return path + (q.size ? `?${q}` : "");
+};
+const groupUrl = (g: Group, pr?: PR) => here(pr ? { pr: refOf(pr) } : {}, `/groups/${encodeURIComponent(g.id)}`);
+const prUrl = (p: PR) => {
+  const r = route();
+  if (r.page === "prs" || (r.page === "groups" && r.id)) return here({ pr: refOf(p) });
+  const g = groupsOf(p)[0];
+  return g ? groupUrl(g, p) : here({ pr: refOf(p) }, "/prs");
+};
+const go = (to: string, replace = false) => { history[replace ? "replaceState" : "pushState"](null, "", to); S.menu = ""; render(); if (route().q.get("who") === "all") fill(S.all.map(live)); };
+
+// ----------------------------------------------------------------- pieces --
+
+const tip = (t: string, label = true) => ` data-tip="${esc(t)}"${label ? ` aria-label="${esc(t.split("\n")[0])}"` : ""}`;
+const help = (t: string) => `<button class="help"${tip(t)}>${icon("help")}</button>`;
+const a = (href: string, body: string, cls = "", more = "") => `<a href="${esc(href)}" class="${cls}"${more}>${body}</a>`;
+const out = (href: string, body: string, cls = "", more = "") => a(href, body, cls, ` target="_blank" rel="noreferrer"${more}`);
+const title = (p: PR) => esc(p.title.replace(/\s*\(v[\d.]+\)$/, ""));
+const chip = (p: PR) => { const s = step(p); return `<span class="step ${s.tone}"${tip(nextStep(p).key === "after" ? nextStep(p).label : s.label, false)}>${icon(s.icon)}<span>${esc(s.label)}</span></span>`; };
+const who = (src: string | null, login: string, t = login, tone = "") => `<span class="ava ${tone}"${tip(t)}>${esc(login[0]?.toUpperCase())}${src ? `<img src="${esc(src)}" alt="" loading="lazy" />` : ""}</span>`;
+const people = (p: PR) => {
+  const m = new Map<string, string>();
+  for (const r of p.review.reviews) m.set(r.login, who(r.avatar, r.login, `${r.login}: ${r.state.toLowerCase().replaceAll("_", " ")}`, r.state === "APPROVED" ? "good" : r.state === "CHANGES_REQUESTED" ? "critical" : ""));
+  for (const r of p.review.requested) if (!m.has(r.name)) m.set(r.name, who(r.avatar, r.name, `${r.name}: asked`));
+  return `<span class="avas">${[...m.values()].slice(0, 3).join("")}</span>`;
+};
+const mark = (v: { tone: string; icon: string; label: string }, t = v.label) => `<span class="mark ${v.tone}"${tip(t)}>${icon(v.icon)}</span>`;
+const frees = (p: PR) => { const n = unblocks(p); return n ? `<span class="frees"${tip(`${plural(n, "PR")} can't merge until this one does`)}>${icon("layers")}${n}</span>` : ""; };
+const act = (p: PR) => { const s = step(p), [label, path] = DO[s.key] ?? ["Open", ""]; return out(p.url + path, `${esc(label)}${icon("external")}`, `btn ${yours(p) ? "primary" : ""}`, tip(`Opens on GitHub`, false)); };
+const bar = (g: Group) => { const s = stats(g), meant = g.prs.length - s.closed; return `<span class="bar"${tip(`${s.merged} of ${meant} merged`)}><i style="width:${s.progress * 100}%"></i></span><span class="num">${s.merged}/${meant}</span>`; };
 const ref = (p: PR) => `<span class="ref">${esc(p.repo.split("/")[1])}#${p.number}</span>`;
 const size = (p: PR) => `<span class="num add">+${p.additions.toLocaleString()}</span> <span class="num del">−${p.deletions.toLocaleString()}</span>`;
-
-const alerts = () => S.mode === "partial"
-  ? `<div class="alert">${icon("conflict")}<span><b>2 repositories didn't load.</b> GitHub says the sign-in for one account expired. The rest is up to date.</span><button class="btn" data-do="retry">Try again</button></div>` : "";
-const skeleton = (n = 8) => `<div class="skels" aria-label="Loading">${"<div class='skel'><i></i><b></b><i></i></div>".repeat(n)}</div>`;
+const menu = (key: string, face: string, body: string, cls = "btn") => `<div class="multi"><button class="${cls}" data-do="menu" data-text="${key}" aria-expanded="${S.menu === key}">${face}</button>${S.menu === key ? `<div class="menu">${body}</div>` : ""}</div>`;
+const check = (on: boolean, label: string, attrs: string, lead = "", n = "") => `<button role="menuitemcheckbox" aria-checked="${on}" ${attrs}><span class="box">${on ? icon("check") : ""}</span>${lead}<span class="t">${esc(label)}</span>${n ? `<span class="num">${n}</span>` : ""}</button>`;
 const empty = (i: string, t: string, body = "") => `<div class="empty">${icon(i)}<b>${t}</b>${body ? `<span>${body}</span>` : ""}</div>`;
-const down = () => empty("conflict", "Can't reach the dashboard", `${esc(S.error || "The server isn't answering.")}<br><button class="btn primary" data-do="retry">Try again</button>`);
-const blocked = () => (S.error || S.mode === "down" ? down() : !S.ready || S.mode === "loading" ? skeleton() : "");
+const skeleton = (n = 9) => `<div class="skels" aria-label="Loading">${"<div class='skel'><i></i><b></b><i></i></div>".repeat(n)}</div>`;
+const blocked = () => S.error || S.mode === "down" ? empty("conflict", "Can't reach the dashboard", `${esc(S.error || "The server isn't answering.")}<br><button class="btn primary" data-do="refresh">Try again</button>`) : !S.ready || S.mode === "loading" ? skeleton() : "";
+const alerts = () => S.mode === "partial" ? `<div class="alert">${icon("conflict")}<span><b>2 repositories didn't load.</b> GitHub says the sign-in for one account expired. The rest is up to date.</span><button class="btn" data-do="refresh">Try again</button></div>` : "";
 
-// A PR's place among what it needs and what needs it, nearest first.
-function chain(p: PR): PR[] {
-  const seen = new Map<string, PR>([[refOf(p).toLowerCase(), p]]);
-  const up = (x: PR) => { for (const d of dependencies(x)) if (d.pr && !seen.has(d.ref.toLowerCase())) { seen.set(d.ref.toLowerCase(), d.pr); up(d.pr); } };
-  up(p);
-  for (const r of dependents(refOf(p))) { const x = find(r); if (x) seen.set(r, x); }
-  return mergeOrder([...seen.values()].sort((x, y) => x.number - y.number));
-}
-const line = (prs: PR[], here?: PR, grip = false) => {
-  const first = prs.find((p) => p.state === "open" && !dependencies(p).some((d) => d.pr?.state === "open"));
-  return `<ol class="line">${prs.map((p, i) => {
-    const s = step(p), linked = i > 0 && dependencies(p).some((d) => sameRef(d.ref, refOf(prs[i - 1])));
-    const needs = dependencies(p).filter((d) => d.pr?.state !== "merged" && !(linked && sameRef(d.ref, refOf(prs[i - 1]))));
-    return `<li class="${linked ? "linked" : ""} ${here === p ? "here" : ""} ${p.state}" data-ref="${esc(refOf(p))}">
-      <span class="node ${s.tone}">${icon(p.state === "open" ? s.icon : p.state)}</span>
-      ${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}
-      ${ref(p)}
-      ${needs.length ? `<span class="after"${tipA(`Merges after ${needs.map((d) => shortRef(d.ref, p.repo)).join(", ")}`)}>${icon("needs")}${esc(shortRef(needs[0].ref, p.repo))}</span>` : ""}
-      ${p === first ? `<span class="next">Next</span>` : ""}
-      ${chip(p)}
-      ${grip ? `<button class="icon-btn" data-do="reorder"${tipA("Move: drag, or ↑ ↓")}>${icon("grip")}</button>` : ""}</li>`;
-  }).join("")}</ol>`;
+// ---------------------------------------------------------------- a group --
+
+const joined = (prs: PR[], i: number) => i > 0 && dependencies(prs[i]).some((d) => sameRef(d.ref, refOf(prs[i - 1])));
+const nextRef = (prs: PR[]) => prs.find((p) => p.state === "open" && !dependencies(p).some((d) => d.pr?.state === "open"));
+// What a PR needs besides the one drawn right above it.
+const also = (prs: PR[], i: number) => dependencies(prs[i]).filter((d) => d.pr?.state === "open" && !(joined(prs, i) && sameRef(d.ref, refOf(prs[i - 1]))));
+const node = (p: PR) => `<span class="node ${p.state === "merged" ? "merged" : step(p).tone}">${icon(p.state === "open" ? step(p).icon : p.state)}</span>`;
+
+const train = (g: Group) => { const prs = inOrder(g); return `<div class="train">${prs.map((p, i) => a(groupUrl(g, p), `${node(p)}<span class="num">${p.number}</span>`, `car ${joined(prs, i) ? "linked" : ""} ${p.state}`, `${tip(`${p.title}\n${step(p).label}`)}`)).join("")}</div>`; };
+
+const line = (g: Group) => {
+  const prs = inOrder(g), first = nextRef(prs), mine = S.mode === "clear" ? undefined : prs.filter(yours).sort(byImpact)[0];
+  return `<ol class="line">${prs.map((p, i) => `<li class="${joined(prs, i) ? "linked" : ""} ${p.state} ${S.drag === refOf(p) ? "drag" : ""}" data-ref="${esc(refOf(p))}">
+    ${node(p)}${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}
+    ${also(prs, i).length ? `<span class="after"${tip(`Merges after ${also(prs, i).map((d) => shortRef(d.ref, p.repo)).join(", ")}`)}>${icon("needs")}${esc(shortRef(also(prs, i)[0].ref, p.repo))}</span>` : ""}
+    ${p === first && p !== mine ? `<span class="next">Next</span>` : ""}${ref(p)}${p === mine ? `<span class="step">${act(p)}</span>` : chip(p)}
+    <button class="icon-btn grip" data-do="grip" data-text="${esc(refOf(p))}"${tip("Drag to reorder, or press ↑ ↓")}>${icon("grip")}</button></li>`).join("")}</ol>`;
 };
+const orderSeg = (g: Group) => `<div class="seg" role="group" aria-label="Order">${[["merge", "Merge order"], ["custom", "Custom"]].map(([k, l]) => `<button data-do="order" data-id="${esc(g.id)}" data-text="${k}" class="${(g.sort === "custom" ? "custom" : "merge") === k ? "on" : ""}" aria-pressed="${(g.sort === "custom" ? "custom" : "merge") === k}">${l}</button>`).join("")}</div>`;
+const groupTools = (g: Group) => `<button class="btn" data-do="copy" data-text="${esc(urls(inOrder(g).map(refOf)))}">${icon("link")}Copy URLs</button><button class="btn" data-do="add" data-id="${esc(g.id)}">${icon("plus")}Add PR</button>
+  ${menu("group", icon("more"), `<button data-do="rename" data-id="${esc(g.id)}">${icon("edit")}Rename</button><button data-do="archive" data-id="${esc(g.id)}">${icon(g.archived ? "unarchive" : "archive")}${g.archived ? "Restore" : "Archive"}</button>`, "icon-btn")}`;
 
-function detail(p: PR, o: Opt) {
-  const s = step(p), c = ci(p), rv = reviewView(p), gs = groupsOf(p), ch = chain(p);
-  const bad = p.ci.checks.filter((x) => x.status === "fail" || x.status === "pending");
-  const wait = dependencies(p).filter((d) => d.pr?.state === "open");
-  const why = s.key === "after" ? `Ready, but ${wait.map((d) => shortRef(d.ref, p.repo)).join(" and ")} must merge first.`
-    : s.key === "ready" ? `Approved and passing.${unblocks(p) ? ` ${plural(unblocks(p), "PR")} ${unblocks(p) === 1 ? "is" : "are"} waiting on this.` : ""}`
-    : s.key === "conflicts" ? `Clashes with ${p.base}.` : s.key === "request" ? "Needs a review and nobody has been asked."
-    : s.key === "ci" ? `${bad.map((x) => x.name).slice(0, 2).join(", ")}` : s.key === "threads" ? "Reviewers are waiting for an answer." : s.key === "running" ? ciText(p) : "";
+function groupPage(g: Group) {
+  const s = stats(g);
+  return `<div class="wide">${a("/groups", `${icon("back")}Groups`, "quiet back")}
+    <header class="page-head"><div><h1>${esc(short(g))}</h1>${about(g) ? `<p>${esc(about(g))}</p>` : ""}</div><div class="tools">${bar(g)}${groupTools(g)}</div></header>
+    <div class="bar-row">${orderSeg(g)}${help("Merge order puts what others depend on first. Custom keeps the order you drag.")}</div>${s.prs.length ? line(g) : empty("group", "No pull requests yet", `<button class="btn primary" data-do="add" data-id="${esc(g.id)}">${icon("plus")}Add PR</button>`)}
+    ${g.description ? `<details class="about"><summary>${icon("chevron")}About this group</summary><p>${esc(g.description)}</p></details>` : ""}</div>`;
+}
+
+// ------------------------------------------------------- list and PR beside --
+
+function row(p: PR, sel: boolean, cls = "") {
+  const s = step(p);
+  return a(prUrl(p), `${node(p)}<span class="two"><span class="t">${title(p)}</span><span class="under"><b class="tone ${s.tone}">${esc(s.label)}</b>${ref(p)}</span></span>${frees(p)}<span class="num when">${age(p.updatedAt)}</span>`, `item ${cls} ${p.state} ${sel ? "on" : ""}`, ` data-ref="${esc(refOf(p))}"${sel ? ' aria-current="true"' : ""}`);
+}
+const rel = (p: PR, d: PR, drop = false) => `<li>${node(d)}${a(prUrl(d), `<span class="t">${title(d)}</span>`, "name")}${ref(d)}${chip(d)}${drop ? `<button class="icon-btn" data-do="unlink" data-id="${esc(refOf(p))}" data-text="${esc(refOf(d))}"${tip("Remove this dependency")}>${icon("x")}</button>` : `<span class="icon-btn"></span>`}</li>`;
+
+function detail(p: PR) {
+  const s = step(p), c = ci(p), rv = reviewView(p), deps = dependencies(p), after = neededBy(p).map(find).filter((x): x is PR => !!x);
+  const bad = p.ci.checks.filter((x) => ["fail", "pending", "cancelled"].includes(x.status)), run = S.running.filter((x) => x.repo && sameRef(x.repo, p.headRepo ?? p.repo) && x.branch === p.head);
+  const wait = deps.filter((d) => d.pr?.state === "open"), n = unblocks(p);
+  const why = s.key === "after" ? `Ready once ${wait.map((d) => shortRef(d.ref, p.repo)).join(" and ")} is in.` : s.key === "ready" ? `Approved and passing.${n ? ` ${plural(n, "PR")} ${n === 1 ? "is" : "are"} waiting on this.` : ""}`
+    : s.key === "conflicts" ? `Clashes with ${p.base}.` : s.key === "request" ? "Needs a review and nobody has been asked." : s.key === "ci" || s.key === "running" ? ciText(p)
+    : s.key === "threads" ? "Reviewers are waiting for an answer." : s.key === "asked" ? `${p.author.login} asked for your review.` : "";
   return `<article class="detail">
-    <header><div class="crumb">${out(p.url, `${ref(p)}${icon("external")}`, "quiet")}${gs.map((g) => a(url(o, "group", g.id), `${icon("group")}${esc(short(g))}`, "quiet")).join("")}
-      <span class="spacer"></span><button class="icon-btn" data-do="copy" data-text="${esc(p.url)}"${tipA("Copy link  c")}>${icon("link")}</button>
-      ${o !== "b" ? a(url(o, route().page, route().arg), icon("x"), "icon-btn close", tipA("Close  Esc")) : ""}</div>
-      <h1>${title(p)}</h1>
-      <div class="meta">${size(p)}<span>${plural(p.files, "file")}</span><span>updated ${ago(p.updatedAt)}</span></div></header>
-    <section class="do ${s.tone}"><span class="node ${s.tone}">${icon(s.icon)}</span><div><b>${esc(s.label)}</b><span>${esc(why)}</span></div>${act(p)}</section>
-    ${ch.length > 1 ? `<section><h2>Merge order <span class="num">${ch.indexOf(p) + 1} of ${ch.length}</span></h2>${line(ch.length > 7 ? ch.slice(Math.max(0, ch.indexOf(p) - 3), ch.indexOf(p) + 4) : ch, p)}</section>` : ""}
+    <header><div class="crumb">${out(p.url, `${ref(p)}${icon("external")}`, "quiet")}${groupsOf(p).map((g) => a(groupUrl(g, p), `${icon("group")}<span class="t">${esc(short(g))}</span>`, "quiet")).join("")}<span class="spacer"></span>
+      <button class="icon-btn" data-do="copy" data-text="${esc(p.url)}"${tip("Copy link  c")}>${icon("link")}</button><button class="icon-btn" data-do="togroup" data-id="${esc(refOf(p))}"${tip("Add to a group  g")}>${icon("group")}</button>${a(here({ pr: "" }), icon("x"), "icon-btn", tip("Close  Esc"))}</div>
+      <h1>${title(p)}</h1><div class="meta">${isMine(p) ? "" : `<span>${esc(p.author.login)}</span>`}${size(p)}<span>${plural(p.files, "file")}</span><span>updated ${ago(p.updatedAt)}</span></div></header>
+    <section class="do">${node(p)}<div><b>${esc(s.label)}</b><span>${esc(why)}</span></div>${act(p)}</section>
     <section class="facts">
-      <a href="${p.url}/files" target="_blank" rel="noreferrer">${mark(rv)}<b>${rv.label}</b><span class="sub">${people(p)}</span></a>
-      <a href="${p.url}/checks" target="_blank" rel="noreferrer">${mark(c)}<b>${c.label}</b><span class="sub">${ciText(p)}</span></a>
-      <a href="${p.url}" target="_blank" rel="noreferrer">${mark({ tone: p.threads.unresolved ? "serious" : "neutral", icon: "thread", label: "Threads" })}<b>${p.threads.unresolved ? `${p.threads.unresolved} open` : "No open threads"}</b><span class="sub">${plural(p.comments, "comment")}</span></a>
-      <a href="${p.url}/commits" target="_blank" rel="noreferrer">${mark({ tone: "neutral", icon: "branch", label: "Branch" })}<b class="mono">${esc(p.head)}</b><span class="sub mono">into ${esc(p.base)}</span></a>
+      ${out(`${p.url}/files`, `${mark(rv)}<b>${rv.label}</b><span class="sub">${people(p)}</span>`)}
+      ${out(`${p.url}/checks`, `${mark(c)}<b>${c.label}</b><span class="sub">${ciText(p)}</span>`)}
+      ${out(p.url, `${mark({ tone: p.threads.unresolved ? "serious" : "neutral", icon: "thread", label: "Threads" })}<b>${p.threads.unresolved ? `${plural(p.threads.unresolved, "open thread")}` : "No open threads"}</b><span class="sub">${plural(p.comments, "comment")}</span>`)}
+      ${out(`${p.url}/commits`, `${mark({ tone: "neutral", icon: "branch", label: "Branch" })}<b class="mono">${esc(p.head)}</b><span class="sub mono">into ${esc(p.base)}</span>`)}
     </section>
-    ${bad.length ? `<section><h2>Checks</h2><ul class="checks">${bad.map((x) => `<li>${out(x.url ?? p.url, `${mark({ tone: x.status === "fail" ? "critical" : "warning", icon: x.status === "fail" ? "x" : "clock", label: x.status })}${esc(x.name)}`)}</li>`).join("")}</ul></section>` : ""}
+    ${bad.length ? `<section><h2>Checks</h2><ul class="rows">${bad.map((x) => `<li>${mark({ tone: x.status === "fail" ? "critical" : "warning", icon: x.status === "fail" ? "x" : x.status === "pending" ? "clock" : "cancel", label: x.status })}${out(x.url ?? p.url, `<span class="t">${esc(x.name)}</span>`, "name")}<span class="ref">${x.status === "fail" ? "failed" : x.status === "pending" ? "running" : "cancelled"}</span></li>`).join("")}</ul></section>` : ""}
+    <section><h2>Depends on ${help("This PR waits until these merge. Stacked branches are found automatically.")}<span class="spacer"></span><button class="btn small" data-do="depend" data-id="${esc(refOf(p))}">${icon("plus")}Add</button></h2>
+      ${deps.length ? `<ul class="rows">${deps.map((d) => d.pr ? rel(p, d.pr, !d.stacked) : `<li><span class="ref">${esc(d.ref)}</span></li>`).join("")}</ul>` : `<p class="sub">Nothing. It can merge on its own.</p>`}</section>
+    ${after.length ? `<section><h2>Needed by</h2><ul class="rows">${after.map((x) => rel(p, x)).join("")}</ul></section>` : ""}
+    ${run.length ? `<section><h2>Running on this Mac</h2><ul class="rows">${run.map((x) => { const up = x.state === "running"; return `<li>${mark({ tone: up ? "good" : "neutral", icon: up ? "dot" : "minus", label: x.state })}${up ? out(x.url, `<span class="t">${esc(x.name)}</span>`, "name") : `<span class="name"><span class="t">${esc(x.name)}</span></span>`}<span class="ref">${esc(x.kind)}, ${esc(x.state)}${x.behind ? `, ${plural(x.behind, "commit")} behind` : ""}</span><button class="btn small" data-do="soon" data-text="${up ? "Stop" : "Start"} ${esc(x.name)}">${up ? "Stop" : "Start"}</button></li>`; }).join("")}</ul></section>` : ""}
   </article>`;
 }
+const beside = (head: string, prs: PR[], sel: PR, chain = false) => `<div class="split"><div class="pane"><div class="pane-head">${head}</div><div class="${chain ? "chain" : ""}">${prs.map((p, i) => row(p, p === sel, chain && joined(prs, i) ? "linked" : "")).join("")}</div></div><div class="right">${detail(sel)}</div></div>`;
 
-const groupHead = (g: Group, o: Opt) => `<header class="page-head"><div><h1>${esc(short(g))}</h1><p>${esc(about(g))}</p></div>
-  <div class="tools">${bar(g)}<button class="btn" data-do="copy" data-text="${esc(g.prs.map((r) => `- https://github.com/${r.replace("#", "/pull/")}`).join("\n"))}">${icon("link")}Copy URLs</button>
-  <button class="icon-btn" data-do="soon" data-text="Edit group"${tipA("Edit")}>${icon("edit")}</button><button class="btn" data-do="soon" data-text="Add pull requests">${icon("plus")}Add</button></div></header>`;
-const ordered = (g: Group) => { const s = stats(g).prs; return [...s.filter((p) => p.state !== "open"), ...mergeOrder(s.filter((p) => p.state === "open"))]; };
-const nextUp = (g: Group) => stats(g).prs.filter((p) => needsYou(p)).sort(byImpact)[0];
-
-// --------------------------------------------------------------- option a --
-
-function inboxRow(p: PR, sel: boolean) {
-  return a(prUrl(p), `<span class="node ${step(p).tone}">${icon(step(p).icon)}</span><span class="two"><span class="t">${title(p)}</span><span class="under"><b class="tone ${step(p).tone}">${esc(step(p).label)}</b>${ref(p)}</span></span>${freed(p)}<span class="num when">${age(p.updatedAt)}</span>`, `item ${sel ? "on" : ""}`, ` data-ref="${esc(refOf(p))}"${sel ? ' aria-current="true"' : ""}`);
-}
-function optionA() {
-  const r = route(), sel = find(r.q.get("pr") ?? ""), nav: [string, string, string][] = [["", "inbox", "Inbox"], ["groups", "group", "Groups"], ["all", "open", "All pull requests"]];
-  const now = open().filter(needsYou).length;
-  let left = blocked(), g: Group | undefined;
-  if (!left) {
-    if (r.page === "group" && (g = S.groups.find((x) => x.id === r.arg))) {
-      left = `<div class="pane-head">${a(url("a", "groups"), icon("back"), "icon-btn", tipA("Groups"))}<h1>${esc(short(g))}</h1><span class="spacer"></span>${bar(g)}<button class="icon-btn" data-do="copy" data-text="${esc(g.prs.map((x) => `- https://github.com/${x.replace("#", "/pull/")}`).join("\n"))}"${tipA("Copy URLs")}>${icon("link")}</button></div>${ordered(g).map((p) => inboxRow(p, p === sel)).join("")}`;
-    } else if (r.page === "groups") {
-      left = `<div class="pane-head"><h1>Groups</h1><span class="spacer"></span><button class="icon-btn" data-do="soon" data-text="New group"${tipA("New group")}>${icon("plus")}</button></div>${active().map((x) => a(url("a", "group", x.id), `<span class="node ${stats(x).status.tone}">${icon(stats(x).status.icon)}</span><span class="two"><span class="t">${esc(short(x))}</span><span class="under"><b class="tone ${stats(x).status.tone}">${esc(stats(x).status.label)}</b></span></span>${bar(x)}`, "item")).join("")}`;
-    } else if (r.page === "all") {
-      left = `<div class="pane-head"><h1>All pull requests</h1><span class="num">${open().length}</span></div>${[...open()].sort((x, y) => y.updatedAt.localeCompare(x.updatedAt)).map((p) => inboxRow(p, p === sel)).join("")}`;
-    } else {
-      left = `<div class="pane-head"><h1>Inbox</h1><span class="spacer"></span><button class="icon-btn" data-do="palette"${tipA("Search  ⌘K")}>${icon("search")}</button></div>${sections().map((s) => {
-        const shut = S.closed.has(s.id);
-        return `<section class="sec"><button class="sec-head" data-do="fold" data-text="${s.id}" aria-expanded="${!shut}">${icon("chevron", shut ? "" : "turn")}${s.name}<span class="num">${s.prs.length}</span></button>${shut ? "" : s.prs.length ? s.prs.map((p) => inboxRow(p, p === sel)).join("") : empty("check", s.empty, "Reviews and checks show up here when they need you.")}</section>`;
-      }).join("")}`;
-    }
-  }
-  return `<div class="a ${sel ? "has-sel" : ""}"><nav class="rail" aria-label="Main"><span class="logo">${icon("open")}</span>${nav.map(([p, i, l]) => a(url("a", p), `${icon(i)}${p === "" && now ? `<em>${now}</em>` : ""}<span class="lbl">${l}</span>`, (r.page === p || (p === "groups" && r.page === "group")) ? "on" : "", tipA(l))).join("")}</nav>
-    <div class="pane">${alerts()}${left}</div>
-    <main class="right">${blocked() ? "" : sel ? detail(sel, "a") : empty("inbox", "Pick a pull request", "<kbd>j</kbd> <kbd>k</kbd> to move, <kbd>↵</kbd> to open on GitHub")}</main></div>`;
-}
-
-// --------------------------------------------------------------- option b --
+// ------------------------------------------------------------------ table --
 
 const VIEWS: [string, string, (p: PR) => boolean][] = [
-  ["", "All", () => true], ["you", "Needs you", needsYou], ["ready", "Ready", (p) => step(p).key === "ready"],
-  ["others", "Waiting", (p) => WAITING.includes(step(p).key)], ["drafts", "Drafts", (p) => p.draft],
+  ["", "All", () => true], ["you", "Needs you", yours], ["ready", "Ready", (p) => step(p).key === "ready"], ["waiting", "Waiting", (p) => WAITING.includes(step(p).key)], ["drafts", "Drafts", (p) => p.draft],
 ];
 const COLS: [string, string, (x: PR, y: PR) => number][] = [
   ["title", "Pull request", (x, y) => x.title.localeCompare(y.title)], ["attention", "Next step", byNeed], ["review", "Review", (x, y) => reviewView(x).label.localeCompare(reviewView(y).label)],
   ["ci", "CI", (x, y) => ci(x).label.localeCompare(ci(y).label)], ["group", "Group", (x, y) => (groupsOf(x)[0]?.name ?? "~").localeCompare(groupsOf(y)[0]?.name ?? "~")], ["size", "Size", (x, y) => y.additions + y.deletions - x.additions - x.deletions], ["updated", "Updated", (x, y) => y.updatedAt.localeCompare(x.updatedAt)],
 ];
-const multi = (key: string, label: string, options: [string, string, number][]) => {
-  const on = (route().q.get(key) ?? "").split(",").filter(Boolean);
-  return `<div class="multi"><button class="btn ${on.length ? "set" : ""}" data-do="menu" data-text="${key}" aria-expanded="${S.menu === key}">${label}${on.length ? `<span class="num">${on.length}</span>` : ""}${icon("down")}</button>${S.menu === key ? `<div class="menu">${options.map(([v, l, n]) => `<button role="menuitemcheckbox" aria-checked="${on.includes(v)}" data-do="filter" data-key="${key}" data-text="${esc(v)}"><span class="box">${on.includes(v) ? icon("check") : ""}</span>${esc(l)}<span class="num">${n}</span></button>`).join("")}</div>` : ""}</div>`;
+const list = (k: string) => (route().q.get(k) ?? "").split(",").filter(Boolean);
+const FILTERS: [string, string, (p: PR) => string[]][] = [["repo", "Repository", (p) => [p.repo]], ["in", "Group", (p) => groupsOf(p).map((g) => g.id)], ["by", "Author", (p) => [p.author.login]]];
+const picks = (key: string, label: string, f: (p: PR) => string[], base: PR[]) => {
+  const on = list(key), n = new Map<string, number>(), pic = new Map(base.map((p) => [p.author.login, p.author.avatar]));
+  base.forEach((p) => f(p).forEach((k) => n.set(k, (n.get(k) ?? 0) + 1)));
+  const name = (k: string) => (key === "repo" ? k.split("/")[1] : key === "in" ? short(S.groups.find((g) => g.id === k)!) : k);
+  const lead = (k: string) => (key === "by" ? who(pic.get(k) ?? null, k) : icon(key === "repo" ? "repo" : "group"));
+  return menu(key, `${label}${on.length ? `<span class="num">${on.length}</span>` : ""}${icon("down")}`, `${[...n].sort((x, y) => y[1] - x[1]).map(([k, c]) => check(on.includes(k), name(k), `data-do="filter" data-key="${key}" data-text="${esc(k)}"`, lead(k), String(c))).join("") || `<p class="sub">Nothing to filter</p>`}${on.length ? `<hr><button data-do="clear" data-key="${key}">${icon("x")}Clear</button>` : ""}`, `btn ${on.length ? "set" : ""}`);
+};
+const base = () => (route().q.get("who") === "all" ? everyone() : [...own(), ...asked()]);
+const rows = () => {
+  const v = VIEWS.find((x) => x[0] === (route().q.get("view") ?? "")) ?? VIEWS[0], q = (route().q.get("q") ?? "").toLowerCase(), cmp = COLS.find((c) => c[0] === S.sort)![2];
+  return base().filter(v[2]).filter((p) => FILTERS.every(([k, , f]) => !list(k).length || f(p).some((x) => list(k).includes(x))) && (!q || `${p.title} ${refOf(p)} ${p.head} ${p.author.login}`.toLowerCase().includes(q))).sort((x, y) => S.dir * cmp(x, y));
 };
 function table(prs: PR[]) {
-  const cmp = COLS.find((c) => c[0] === S.sort)![2], rows = [...prs].sort((x, y) => S.dir * cmp(x, y)), all = rows.length > 0 && rows.every((p) => S.picked.has(refOf(p)));
-  if (!rows.length) return empty("check", "Nothing here", "Clear a filter, or pick another view.");
-  return `<table><thead><tr><th class="ck"><input type="checkbox" data-do="pickall" aria-label="Select all" ${all ? "checked" : ""}></th>${COLS.map(([k, l]) => `<th class="c-${k}" aria-sort="${S.sort === k ? (S.dir > 0 ? "ascending" : "descending") : "none"}"><button data-do="sort" data-text="${k}">${l}${S.sort === k ? icon("down", S.dir > 0 ? "" : "flip") : ""}</button></th>`).join("")}<th></th></tr></thead><tbody>${rows.map((p) => {
-    const g = groupsOf(p)[0], c = ci(p), rv = reviewView(p);
-    return `<tr data-ref="${esc(refOf(p))}" class="${S.picked.has(refOf(p)) ? "on" : ""}"><td class="ck"><input type="checkbox" data-do="pick" data-text="${esc(refOf(p))}" aria-label="Select ${esc(refOf(p))}" ${S.picked.has(refOf(p)) ? "checked" : ""}></td>
-      <td class="c-title">${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}${ref(p)}</td><td>${chip(p)}${freed(p)}</td><td class="c-review">${mark(rv)}${people(p)}</td><td class="c-ci">${mark(c, `${c.label}: ${ciText(p)}`)}</td>
-      <td class="c-group">${g ? a(url("b", "group", g.id), esc(short(g)), "quiet") : ""}</td><td class="c-size">${size(p)}</td><td class="num when c-updated">${age(p.updatedAt)}</td><td>${out(p.url, icon("external"), "icon-btn", tipA("Open on GitHub"))}</td></tr>`;
+  const all = route().q.get("who") === "all", on = prs.length > 0 && prs.every((p) => S.picked.has(refOf(p)));
+  if (all && !S.allLoaded) return skeleton();
+  if (!prs.length) return empty("check", "Nothing here", list("repo").length + list("in").length + list("by").length || route().q.get("q") ? `<button class="btn" data-do="clearall">Clear filters</button>` : "");
+  return `<table><thead><tr><th class="ck"><input type="checkbox" data-do="pickall" aria-label="Select all" ${on ? "checked" : ""}></th>${COLS.map(([k, l]) => `<th class="c-${k}" aria-sort="${S.sort === k ? (S.dir > 0 ? "ascending" : "descending") : "none"}"><button data-do="sort" data-text="${k}">${l}${S.sort === k ? icon("down", S.dir > 0 ? "" : "flip") : ""}</button></th>`).join("")}</tr></thead><tbody>${prs.map((p) => {
+    const g = groupsOf(p)[0], c = ci(p), rv = reviewView(p), k = esc(refOf(p)), n = p.ci.counts;
+    return `<tr data-ref="${k}" class="${S.picked.has(refOf(p)) ? "on" : ""}"><td class="ck"><input type="checkbox" data-do="pick" data-text="${k}" aria-label="Select ${k}" ${S.picked.has(refOf(p)) ? "checked" : ""}></td>
+      <td class="c-title"><div>${isMine(p) ? "" : who(p.author.avatar, p.author.login)}${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}${ref(p)}</div></td><td class="c-attention"><div>${chip(p)}${frees(p)}</div></td><td class="c-review"><div>${mark(rv)}${people(p)}</div></td><td class="c-ci"><div>${mark(c, `${c.label}: ${ciText(p)}`)}${p.ci.total ? `<span class="num">${p.ci.total - n.skip}/${p.ci.total}</span>` : ""}</div></td>
+      <td class="c-group">${g ? a(groupUrl(g), `<span class="t">${esc(short(g))}</span>`, "quiet") : ""}</td><td class="c-size">${size(p)}</td><td class="num c-updated">${age(p.updatedAt)}</td></tr>`;
   }).join("")}</tbody></table>`;
 }
-function optionB() {
-  const r = route(), v = VIEWS.find((x) => x[0] === (r.q.get("view") ?? "")) ?? VIEWS[0], pr = r.page === "pr" ? find(r.arg) : undefined, g = S.groups.find((x) => x.id === r.arg);
-  let body = blocked();
-  if (!body && pr) body = `<div class="narrow">${a(url("b"), `${icon("back")}Pull requests`, "quiet back")}${detail(pr, "b")}</div>`;
-  else if (!body && r.page === "group" && g) body = `<div class="wide">${a(url("b", "groups"), `${icon("back")}Groups`, "quiet back")}${groupHead(g, "b")}${line(ordered(g), undefined, true)}</div>`;
-  else if (!body && r.page === "groups") body = `<div class="wide"><header class="page-head"><div><h1>Groups</h1></div><button class="btn primary" data-do="soon" data-text="New group">${icon("plus")}New group</button></header><table class="g"><tbody>${active().map((x) => `<tr><td>${a(url("b", "group", x.id), `<span class="t">${esc(short(x))}</span>`, "name")}<span class="t sub">${esc(about(x))}</span></td><td><span class="step ${stats(x).status.tone}">${icon(stats(x).status.icon)}<span>${esc(stats(x).status.label)}</span></span></td><td class="prog">${bar(x)}</td><td class="when num">${ago(x.updatedAt)}</td></tr>`).join("")}</tbody></table></div>`;
-  else if (!body) {
-    const count = (f: (p: PR) => string[]) => { const m = new Map<string, number>(); open().forEach((p) => f(p).forEach((k) => m.set(k, (m.get(k) ?? 0) + 1))); return m; };
-    const repos = count((p) => [p.repo]), gr = count((p) => groupsOf(p).map((x) => x.id)), fr = (r.q.get("repo") ?? "").split(",").filter(Boolean), fg = (r.q.get("in") ?? "").split(",").filter(Boolean), q = S.q.toLowerCase();
-    const rows = open().filter(v[2]).filter((p) => (!fr.length || fr.includes(p.repo)) && (!fg.length || groupsOf(p).some((x) => fg.includes(x.id))) && (!q || `${p.title} ${refOf(p)} ${p.head}`.toLowerCase().includes(q)));
-    body = `<div class="wide"><div class="bar-row"><div class="tabs">${VIEWS.map(([k, l, f]) => a(url("b", "", "", { view: k, repo: fr.join(","), in: fg.join(",") }), `${l}<span class="num">${open().filter(f).length}</span>`, k === v[0] ? "on" : "")).join("")}</div><span class="spacer"></span>
-      ${multi("repo", "Repository", [...repos].map(([k, n]) => [k, k.split("/")[1], n]))}${multi("in", "Group", active().filter((x) => gr.has(x.id)).map((x) => [x.id, short(x), gr.get(x.id)!]))}
-      <label class="search">${icon("search")}<input id="q" type="search" placeholder="Search" value="${esc(S.q)}" aria-label="Search"><kbd>/</kbd></label></div>${table(rows)}</div>`;
-  }
-  const tab = r.page.startsWith("group") ? "groups" : "";
-  return `<div class="b"><header class="top"><span class="logo">${icon("open")}</span><nav class="seg" aria-label="Main">${a(url("b"), `${icon("open")}Pull requests`, tab ? "" : "on")}${a(url("b", "groups"), `${icon("group")}Groups`, tab ? "on" : "")}</nav><span class="spacer"></span><button class="btn" data-do="palette">${icon("search")}<span class="lbl">Go to</span><kbd>⌘K</kbd></button></header>
-    <main>${alerts()}${body}</main>${S.picked.size ? `<div class="bulk" role="toolbar" aria-label="Selected"><b>${S.picked.size} selected</b><button class="btn" data-do="copy" data-text="${esc([...S.picked].map((x) => `- https://github.com/${x.replace("#", "/pull/")}`).join("\n"))}">${icon("link")}Copy URLs</button><button class="btn" data-do="soon" data-text="Add to group">${icon("group")}Add to group</button><button class="btn" data-do="soon" data-text="Set merge order">${icon("needs")}Set order</button><button class="icon-btn" data-do="unpick"${tipA("Clear")}>${icon("x")}</button></div>` : ""}</div>`;
+const seg = (k: string, opts: [string, string][]) => `<div class="seg">${opts.map(([v, l]) => a(here({ [k]: v }), l, (route().q.get(k) ?? "") === v ? "on" : "")).join("")}</div>`;
+function prsPage(sel?: PR) {
+  const prs = rows(), v = route().q.get("view") ?? "";
+  if (sel) return beside(`<h1>${VIEWS.find((x) => x[0] === v)?.[1] === "All" ? "Pull requests" : VIEWS.find((x) => x[0] === v)?.[1]}</h1><span class="num">${prs.length}</span><span class="spacer"></span>${a(here({ pr: "" }), `${icon("back")}Table`, "btn small", tip("Back to the table  Esc", false))}`, prs, sel);
+  return `<div class="wide"><div class="bar-row"><div class="tabs">${VIEWS.map(([k, l, f]) => a(here({ view: k }), `${l}<span class="num">${base().filter(f).length}</span>`, k === v ? "on" : "")).join("")}</div></div>
+    <div class="bar-row">${seg("who", [["", "Mine"], ["all", "Everyone"]])}${FILTERS.filter(([k]) => k !== "by" || route().q.get("who") === "all").map(([k, l, f]) => picks(k, l, f, base())).join("")}<span class="spacer"></span><label class="search">${icon("search")}<input id="q" type="search" placeholder="Filter" value="${esc(route().q.get("q") ?? "")}" aria-label="Filter pull requests"><kbd>/</kbd></label></div>${table(prs)}</div>`;
 }
 
-// --------------------------------------------------------------- option c --
+// --------------------------------------------------------- overview, others --
 
-const train = (prs: PR[], sel?: PR) => `<div class="train">${prs.map((p, i) => {
-  const s = step(p), linked = i > 0 && dependencies(p).some((d) => sameRef(d.ref, refOf(prs[i - 1])));
-  return a(prUrl(p), `<span class="node ${p.state === "merged" ? "merged" : s.tone}">${icon(p.state === "open" ? s.icon : p.state)}</span><span class="num">${p.number}</span>`, `car ${linked ? "linked" : ""} ${p === sel ? "on" : ""} ${p.state}`, ` data-ref="${esc(refOf(p))}"${tipA(`${p.title}\n${s.label}`)}`);
-}).join("")}</div>`;
-const inline = (prs: PR[], sel?: PR) => (sel && prs.includes(sel) ? `<div class="inline">${detail(sel, "c")}</div>` : "");
-function optionC() {
-  const r = route(), sel = find(r.q.get("pr") ?? ""), g = r.page === "group" ? S.groups.find((x) => x.id === r.arg) : undefined, solo = open().filter((p) => !groupsOf(p).length);
-  const gs = [...active()].sort((x, y) => stats(y).needYou - stats(x).needYou);
-  let body = blocked();
-  if (!body && g) body = `${groupHead(g, "c")}${train(ordered(g), sel)}${inline(ordered(g), sel)}<h2 class="lead">Merge order</h2>${line(ordered(g), sel, true)}`;
-  else if (!body && r.page === "solo") body = `<header class="page-head"><div><h1>Not in a group</h1></div></header>${solo.length ? line(solo, sel) + inline(solo, sel) : empty("check", "Every pull request is in a group")}`;
-  else if (!body) body = `<header class="page-head"><div><h1>Changes</h1><p>${S.mode === "clear" ? "Nothing needs you right now." : `${plural(open().filter(needsYou).length, "PR")} need you in ${plural(gs.filter((x) => stats(x).needYou).length, "change")}`}</p></div></header>${gs.map((x) => {
-    const prs = ordered(x), n = S.mode === "clear" ? undefined : nextUp(x);
-    return `<section class="change"><header>${a(url("c", "group", x.id), `<h2>${esc(short(x))}</h2>`, "name")}<span class="grow"><span class="t sub">${esc(about(x))}</span>${bar(x)}</span>${n ? `<span class="todo">${a(prUrl(n), ref(n), "quiet")}${act(n)}</span>` : `<span class="step ${stats(x).status.tone}">${icon("clock")}<span>Waiting on others</span></span>`}</header>${train(prs, sel)}${inline(prs, sel)}</section>`;
-  }).join("")}`;
-  return `<div class="c"><nav class="side" aria-label="Main"><span class="brand"><span class="logo">${icon("open")}</span>Changes</span>${a(url("c"), `${icon("home")}<span class="t">Overview</span>`, r.page ? "" : "on")}<h3>Groups<button class="icon-btn" data-do="soon" data-text="New group"${tipA("New group")}>${icon("plus")}</button></h3>${gs.map((x) => a(url("c", "group", x.id), `<i class="dot ${stats(x).status.tone}"></i><span class="t">${esc(short(x))}</span><span class="num">${stats(x).open}</span>`, r.arg === x.id ? "on" : "", tipA(`${x.name}: ${stats(x).status.label}`))).join("")}${a(url("c", "solo"), `<i class="dot"></i><span class="t">Not in a group</span><span class="num">${solo.length}</span>`, r.page === "solo" ? "on" : "")}<span class="spacer"></span><button class="btn" data-do="palette">${icon("search")}Go to<kbd>⌘K</kbd></button></nav><main>${alerts()}${body}</main></div>`;
+function overview() {
+  const p = own(), n = p.filter(needsYou).length, rq = asked(), solo = p.filter((x) => !groupsOf(x).length).sort(byImpact), gs = [...active()].sort((x, y) => stats(y).needYou - stats(x).needYou || y.updatedAt.localeCompare(x.updatedAt));
+  const fig = (to: string, label: string, v: string | number, i: string, tone: string) => a(to, `<span class="mark ${tone}">${icon(i)}</span><b>${v}</b><span>${label}</span>`, "fig");
+  return `<div class="wide"><div class="figs">${fig(here({ view: "you" }, "/prs"), "need you", n, "bolt", n ? "serious" : "neutral")}${fig(here({ view: "ready" }, "/prs"), "ready to merge", p.filter((x) => step(x).key === "ready").length, "check", "good")}${fig(here({ view: "waiting" }, "/prs"), "waiting", p.filter((x) => WAITING.includes(step(x).key)).length, "hourglass", "warning")}${fig(here({ view: "you" }, "/prs"), "reviews asked of you", S.allLoaded ? rq.length : "…", "eye", rq.length ? "serious" : "neutral")}<span class="fig"><span class="mark merged">${icon("merged")}</span><b>${S.merged ?? "…"}</b><span>merged this week</span></span></div>
+    ${rq.length ? `<section class="change"><header><h2>Reviews asked of you</h2></header>${rq.map((x) => row(x, false)).join("")}</section>` : ""}
+    ${gs.map((g) => { const next = S.mode === "clear" ? undefined : stats(g).prs.filter(yours).sort(byImpact)[0], st = stats(g).status; return `<section class="change"><header>${a(groupUrl(g), `<h2>${esc(short(g))}</h2>`, "name")}<span class="grow"><span class="t sub">${esc(about(g))}</span></span>${bar(g)}${next ? `<span class="todo">${a(groupUrl(g, next), ref(next), "quiet")}${act(next)}</span>` : `<span class="step ${st.tone}">${icon(st.icon)}<span>${esc(st.label)}</span></span>`}</header>${train(g)}</section>`; }).join("") || empty("group", "No groups yet", `<button class="btn primary" data-do="newgroup">${icon("plus")}New group</button>`)}
+    ${solo.length ? `<section class="change"><header><h2>Not in a group</h2></header>${solo.map((x) => row(x, false)).join("")}</section>` : ""}</div>`;
 }
+function groupsPage() {
+  const tr = (g: Group) => { const s = stats(g), n = g.archived || S.mode === "clear" ? undefined : s.prs.filter(yours).sort(byImpact)[0]; return `<tr data-href="${esc(groupUrl(g))}"><td class="g-name">${a(groupUrl(g), `<span class="t">${esc(short(g))}</span>`, "name")}<span class="t sub">${esc(about(g))}</span></td><td class="g-status">${g.archived ? "" : `<span class="step ${s.status.tone}">${icon(s.status.icon)}<span>${esc(s.status.label)}</span></span>`}</td><td class="g-next">${n ? a(groupUrl(g, n), `<span class="tone ${step(n).tone}">${esc(step(n).label)}</span>${ref(n)}`, "quiet") : ""}</td><td class="prog">${g.archived ? `<span class="num">${plural(g.prs.length, "PR")}</span>` : bar(g)}</td><td class="num g-when">${ago(g.updatedAt)}</td></tr>`; };
+  const old = S.groups.filter((g) => g.archived);
+  return `<div class="wide"><header class="page-head"><div><h1>Groups ${help("Pull requests made for one change, often across repositories.")}</h1></div><button class="btn primary" data-do="newgroup">${icon("plus")}New group</button></header>
+    <table class="g"><thead><tr><th class="g-name">Group</th><th class="g-status">Status</th><th class="g-next">Next</th><th class="prog">Merged</th><th class="g-when">Updated</th></tr></thead><tbody>${active().map(tr).join("")}</tbody></table>
+    ${old.length ? `<button class="sec-head" data-do="archived" aria-expanded="${S.archived}">${icon("chevron", S.archived ? "turn" : "")}Archived<span class="num">${old.length}</span></button>${S.archived ? `<table class="g old"><tbody>${old.map(tr).join("")}</tbody></table>` : ""}` : ""}</div>`;
+}
+const reposPage = () => `<div class="wide"><header class="page-head"><div><h1>Repositories</h1></div><button class="btn primary" data-do="soon" data-text="Add repositories">${icon("plus")}Add</button></header><table class="g"><thead><tr><th>Repository</th><th>Your open PRs</th><th>All open PRs</th><th>Account</th></tr></thead><tbody>${S.tracked.map((t) => { const to = here({ repo: t.repo, who: "all" }, "/prs"); return `<tr data-href="${esc(to)}"><td>${a(to, `<span class="t">${esc(t.repo)}</span>`, "name")}</td><td class="num">${own().filter((p) => sameRef(p.repo, t.repo)).length}</td><td class="num">${S.allLoaded ? everyone().filter((p) => sameRef(p.repo, t.repo)).length : "…"}</td><td class="ref">${esc(t.account)}</td></tr>`; }).join("")}</tbody></table></div>`;
 
 // ------------------------------------------------------------------ shell --
 
-const NAMES: [Opt, string][] = [["a", "Inbox"], ["b", "Table"], ["c", "Changes"]];
 const MODES: [Mode, string][] = [["live", "Your data"], ["loading", "Loading"], ["partial", "One account failing"], ["down", "Offline"], ["clear", "Nothing to do"]];
-const theme = () => localStorage.getItem("mock-theme") ?? "system";
-const paint = () => { const t = theme(); document.documentElement.classList.toggle("dark", t === "dark" || (t === "system" && matchMedia("(prefers-color-scheme: dark)").matches)); };
+const theme = () => saved("theme", "system");
+const paint = () => document.documentElement.classList.toggle("dark", theme() === "dark" || (theme() === "system" && matchMedia("(prefers-color-scheme: dark)").matches));
+const NAV: [string, string, string][] = [["", "home", "Overview"], ["prs", "open", "Pull requests"], ["groups", "group", "Groups"], ["repos", "repo", "Repositories"]];
 function render() {
-  const r = route(), was = document.activeElement?.id, y = $(".pane")?.scrollTop ?? 0, key = `${r.o}/${r.page}/${r.arg}`;
-  $("#app").innerHTML = { a: optionA, b: optionB, c: optionC }[r.o]();
-  if ($("#app").dataset.key === key && $(".pane")) $(".pane").scrollTop = y;
-  if ($("#app").dataset.key !== key) scrollTo(0, 0);
-  $("#app").dataset.key = key;
-  $("#mock").innerHTML = `<b>Mockup</b><div class="seg">${NAMES.map(([o, l], i) => a(url(o), `<kbd>${i + 1}</kbd>${l}`, o === r.o ? "on" : "")).join("")}</div><select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}" ${m === S.mode ? "selected" : ""}>${l}</option>`).join("")}</select><select id="theme" aria-label="Theme">${["system", "light", "dark"].map((t) => `<option ${t === theme() ? "selected" : ""}>${t}</option>`).join("")}</select>`;
+  const r = route(), was = document.activeElement?.id, focus = (document.activeElement as HTMLElement)?.dataset?.do === "grip" ? (document.activeElement as HTMLElement).dataset.text : "", sel = find(r.q.get("pr") ?? ""), g = S.groups.find((x) => x.id === r.id), scroll = $(".pane")?.scrollTop ?? 0, rscroll = $(".right")?.scrollTop ?? 0, key = `${r.page}/${r.id}`, prKey = r.q.get("pr") ?? "";
+  if (S.ready && r.page === "groups" && r.id && !g) { history.replaceState(null, "", "/groups"); return render(); }
+  const app = $("#app"), same = app.dataset.key === key, n = own().filter(needsYou).length + asked().length;
+  const page = blocked() || (r.page === "prs" ? prsPage(sel) : r.page === "repos" ? reposPage() : r.page === "groups" && g ? (sel ? beside(`${a(groupUrl(g), icon("back"), "icon-btn", tip("The whole group  Esc"))}<h1 class="t">${esc(short(g))}</h1><span class="spacer"></span>${bar(g)}<button class="icon-btn" data-do="copy" data-text="${esc(urls(inOrder(g).map(refOf)))}"${tip("Copy URLs")}>${icon("link")}</button>`, inOrder(g), sel, true) : groupPage(g)) : r.page === "groups" ? groupsPage() : overview());
+  app.innerHTML = `<header class="top"><a class="logo" href="/"${tip("Overview")}>${icon("open")}</a><nav class="seg" aria-label="Main">${NAV.map(([p, i, l]) => a(`/${p}`, `${icon(i)}<span class="lbl">${l}</span>${p === "prs" && n ? `<em>${n}</em>` : ""}`, r.page === p ? "on" : "", r.page === p ? ' aria-current="page"' : "")).join("")}</nav><span class="spacer"></span>
+      <span id="busy" class="${S.busy ? "on" : ""}"${tip("Updating")}></span><button class="btn" data-do="palette">${icon("search")}<span class="lbl">Go to</span><kbd>⌘K</kbd></button>
+      ${menu("settings", `<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="1.9"/><circle cx="6" cy="11" r="1.9"/></svg>`, `<h3>Show</h3>${check(S.drafts, "Drafts", 'data-do="show" data-text="drafts"')}${check(S.bots, "Bots", 'data-do="show" data-text="bots"')}<hr><h3>Theme</h3><div class="seg">${["light", "dark", "system"].map((t) => `<button data-do="theme" data-text="${t}" class="${theme() === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div><hr><button data-do="keys">${icon("terminal")}Keyboard shortcuts<kbd>?</kbd></button><button data-do="refresh">${icon("refresh")}Update now<kbd>r</kbd></button>${S.at ? `<p class="sub">Updated ${ago(S.at)}</p>` : ""}`, "icon-btn").replace('aria-expanded', `${tip("Display")} aria-expanded`)}</header>
+    <main>${alerts()}${page}</main>${S.picked.size ? `<div class="bulk" role="toolbar" aria-label="Selected"><b>${S.picked.size} selected</b><button class="btn" data-do="copy" data-text="${esc(urls([...S.picked]))}">${icon("link")}Copy URLs</button><button class="btn" data-do="togroup">${icon("group")}Add to group</button><button class="icon-btn" data-do="unpick"${tip("Clear")}>${icon("x")}</button></div>` : ""}`;
+  document.body.classList.toggle("has-pr", !!sel && !!$(".split"));
+  if (same) { if ($(".pane")) $(".pane").scrollTop = scroll; if ($(".right") && app.dataset.pr === prKey) $(".right").scrollTop = rscroll; }
+  else scrollTo(0, 0);
+  if (sel && app.dataset.pr !== prKey) $(".item.on")?.scrollIntoView({ block: "nearest" });
+  app.dataset.key = key; app.dataset.pr = prKey;
+  if (!$("#mode")) $("#mock").innerHTML = `<b>Mockup</b><select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select><span class="sub">Changes stay in this tab</span><a class="quiet" href="/a" data-hard>Round one</a>`;
+  $<HTMLSelectElement>("#mode").value = S.mode;
   if (was === "q") { const q = $<HTMLInputElement>("#q"); q?.focus(); q?.setSelectionRange(q.value.length, q.value.length); }
-  document.title = `${NAMES.find((n) => n[0] === r.o)![1]} · mockup`;
+  if (focus) $$(".grip").find((x) => x.dataset.text === focus)?.focus();
+  document.title = `${n ? `(${n}) ` : ""}${sel ? `${shortRef(refOf(sel))}` : g ? short(g) : NAV.find((x) => x[0] === r.page)?.[2] ?? "Overview"} · PR dashboard`;
 }
-function toast(text: string) {
+function toast(text: string, undo?: () => void) {
   const t = document.createElement("div");
-  t.textContent = text; $("#toasts").append(t); setTimeout(() => t.remove(), 3200);
+  t.textContent = text;
+  if (undo) { const b = Object.assign(document.createElement("button"), { textContent: "Undo", className: "undo" }); b.onclick = () => { undo(); t.remove(); }; t.append(b); }
+  $("#toasts").append(t); setTimeout(() => t.remove(), undo ? 7000 : 3200);
 }
-let hit = 0;
-const hits = (q: string) => [
-  ...open().map((p) => ({ to: prUrl(p), l: title(p), s: ref(p), i: step(p).icon, h: `${p.title} ${refOf(p)} ${p.head}` })),
-  ...active().map((g) => ({ to: url(route().o, "group", g.id), l: esc(short(g)), s: "Group", i: "group", h: g.name })),
-].filter((x) => x.h.toLowerCase().includes(q.toLowerCase())).slice(0, 9);
-function palette(q = "") {
-  const d = $<HTMLDialogElement>("#palette");
-  if (!d.open) { d.innerHTML = `<label>${icon("search")}<input id="pq" placeholder="Go to a pull request or group" aria-label="Go to"></label><div id="hits"></div>`; d.showModal(); }
-  $("#hits").innerHTML = hits(q).map((h, i) => a(h.to, `${icon(h.i)}<span class="t">${h.l}</span>${h.s}`, i === hit ? "on" : "")).join("") || empty("search", "No match");
+// Every change can be taken back: keep the groups and links as they were.
+function change(text: string, fn: () => void) {
+  const before = structuredClone({ groups: S.groups, needs: S.needs });
+  fn(); relink(); render();
+  toast(text, () => { Object.assign(S, before); relink(); render(); });
 }
-const DOES: Record<string, (el: HTMLElement) => void> = {
-  retry: () => { S.mode = "live"; S.ready = false; render(); load(); },
-  copy: (el) => navigator.clipboard.writeText(el.dataset.text!).then(() => toast(el.dataset.text!.startsWith("- ") ? `Copied ${plural(el.dataset.text!.split("\n").length, "URL")}` : "Copied the link"), () => toast("The browser blocked copying")),
-  soon: (el) => toast(`${el.dataset.text}: not part of the mockup`),
-  reorder: () => toast("Reordering works as it does today; not part of the mockup"),
-  fold: (el) => { const k = el.dataset.text!; S.closed.has(k) ? S.closed.delete(k) : S.closed.add(k); render(); },
-  sort: (el) => { const k = el.dataset.text!; S.dir = S.sort === k ? -S.dir : 1; S.sort = k; render(); },
-  menu: (el) => { S.menu = S.menu === el.dataset.text ? "" : el.dataset.text!; render(); },
-  filter: (el) => {
-    const r = route(), k = el.dataset.key!, v = new Set((r.q.get(k) ?? "").split(",").filter(Boolean)), x = el.dataset.text!;
-    v.has(x) ? v.delete(x) : v.add(x);
-    v.size ? r.q.set(k, [...v].join(",")) : r.q.delete(k);
-    history.replaceState(null, "", location.pathname + (r.q.size ? `?${r.q}` : "")); render();
-  },
-  pick: (el) => { const k = el.dataset.text!; S.picked.has(k) ? S.picked.delete(k) : S.picked.add(k); render(); },
-  pickall: () => { const all = [...document.querySelectorAll<HTMLElement>("tbody tr[data-ref]")].map((x) => x.dataset.ref!); all.every((x) => S.picked.has(x)) ? S.picked.clear() : all.forEach((x) => S.picked.add(x)); render(); },
-  unpick: () => { S.picked.clear(); render(); },
-  palette: () => { hit = 0; palette(); },
+
+// ---------------------------------------------------------------- palette --
+
+type Hit = { l: string; s: string; i: string; h: string; run: () => void };
+let hit = 0, source: () => Hit[] = () => [], typed: ((q: string) => Hit | undefined) | undefined;
+const prHits = (prs: PR[], run: (p: PR) => void): Hit[] => prs.map((p) => ({ l: title(p), s: ref(p), i: step(p).icon, h: `${p.title} ${refOf(p)} ${p.head}`, run: () => run(p) }));
+const groupHits = (run: (g: Group) => void): Hit[] => active().map((g) => ({ l: esc(short(g)), s: `<span class="ref">Group</span>`, i: "group", h: g.name, run: () => run(g) }));
+const hits = () => {
+  const q = $<HTMLInputElement>("#pq").value.trim(), words = q.toLowerCase().split(/\s+/), found = source().filter((x) => words.every((w) => x.h.toLowerCase().includes(w))).slice(0, 9), own = q && typed?.(q);
+  return own ? [...found, own] : found;
 };
+function ask(placeholder: string, from: () => Hit[], make?: typeof typed) {
+  source = from; typed = make; hit = 0; S.menu = "";
+  const d = $<HTMLDialogElement>("#palette");
+  d.innerHTML = `<label>${icon("search")}<input id="pq" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" autocomplete="off"></label><div id="hits"></div>`;
+  if (!d.open) d.showModal();
+  $("#pq").focus(); draw();
+}
+const draw = () => { $("#hits").innerHTML = hits().map((h, i) => `<button data-do="hit" data-text="${i}" class="${i === hit ? "on" : ""}">${icon(h.i)}<span class="t">${h.l}</span>${h.s}</button>`).join("") || empty("search", "No match"); };
+const choose = (i: number) => { const h = hits()[i]; if (h) { $<HTMLDialogElement>("#palette").close(); h.run(); } };
+const goTo = () => ask("Go to a pull request, group or page", () => [...NAV.map(([p, i, l]) => ({ l, s: "", i, h: l, run: () => go(`/${p}`) })), ...groupHits((g) => go(groupUrl(g))), ...prHits([...own(), ...everyone().filter((p) => !isMine(p))], (p) => go(prUrl(p)))]);
+const newId = (name: string) => `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36)}`;
+const makeGroup = (name: string, prs: string[]): Group => ({ id: newId(name), name, description: "", prs, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), archived: false });
+const toGroup = (refs: string[]) => ask("Add to a group, or type a new name", () => groupHits((g) => change(`Added to ${short(g)}`, () => { g = S.groups.find((x) => x.id === g.id)!; g.prs = [...new Set([...g.prs, ...refs])]; S.picked.clear(); })),
+  (q) => ({ l: `New group “${esc(q)}”`, s: "", i: "plus", h: q, run: () => change(`Created ${q}`, () => { S.groups = [makeGroup(q, refs), ...S.groups]; S.picked.clear(); }) }));
+
+const DOES: Record<string, (el: HTMLElement) => void> = {
+  refresh: () => { S.mode = "live"; S.menu = ""; if (S.error) { S.error = ""; S.ready = false; } render(); load().then(() => toast("Up to date")); },
+  copy: (el) => navigator.clipboard.writeText(el.dataset.text!).then(() => toast(el.dataset.text!.startsWith("- ") ? `Copied ${plural(el.dataset.text!.split("\n").length, "URL")}` : "Copied the link"), () => toast("The browser blocked copying")),
+  soon: (el) => toast(`${el.dataset.text}: not wired in the mockup`),
+  menu: (el) => { S.menu = S.menu === el.dataset.text ? "" : el.dataset.text!; render(); },
+  sort: (el) => { const k = el.dataset.text!; S.dir = S.sort === k ? -S.dir : 1; S.sort = k; render(); },
+  filter: (el) => { const k = el.dataset.key!, v = new Set(list(k)), x = el.dataset.text!, m = S.menu; v.has(x) ? v.delete(x) : v.add(x); go(here({ [k]: [...v].join(",") }), true); S.menu = m; render(); },
+  clear: (el) => go(here({ [el.dataset.key!]: "" }), true),
+  clearall: () => go(here({ repo: "", in: "", by: "", q: "" }), true),
+  pick: (el) => { const k = el.dataset.text!; S.picked.has(k) ? S.picked.delete(k) : S.picked.add(k); render(); },
+  pickall: () => { const all = $$("tbody tr[data-ref]").map((x) => x.dataset.ref!); all.every((x) => S.picked.has(x)) ? S.picked.clear() : all.forEach((x) => S.picked.add(x)); render(); },
+  unpick: () => { S.picked.clear(); render(); },
+  show: (el) => { const k = el.dataset.text as "drafts" | "bots"; S[k] = !S[k]; localStorage.setItem(`mock-${k}`, S[k] ? "1" : "0"); render(); },
+  theme: (el) => { localStorage.setItem("mock-theme", el.dataset.text!); paint(); render(); },
+  archived: () => { S.archived = !S.archived; render(); },
+  palette: goTo,
+  hit: (el) => choose(+el.dataset.text!),
+  order: (el) => { const g = S.groups.find((x) => x.id === el.dataset.id)!; if ((g.sort === "custom") === (el.dataset.text === "custom")) return; if (el.dataset.text === "custom") g.prs = [...inOrder(g).map(refOf), ...stats(g).missing]; g.sort = el.dataset.text; render(); },
+  add: (el) => { const id = el.dataset.id!, g = S.groups.find((x) => x.id === id)!; ask(`Add a pull request to ${short(g)}`, () => prHits([...own(), ...everyone().filter((p) => !isMine(p))].filter((p) => !g.prs.some((r) => sameRef(r, refOf(p)))), (p) => change(`Added ${shortRef(refOf(p))}`, () => { S.groups.find((x) => x.id === id)!.prs.push(refOf(p)); }))); },
+  rename: (el) => { const id = el.dataset.id!; ask("New name", () => [], (q) => ({ l: `Rename to “${esc(q)}”`, s: "", i: "edit", h: q, run: () => change("Renamed", () => { S.groups.find((x) => x.id === id)!.name = q; }) })); },
+  archive: (el) => { const id = el.dataset.id!, was = S.groups.find((x) => x.id === id)!.archived; S.menu = ""; change(was ? "Restored" : "Archived", () => { S.groups.find((x) => x.id === id)!.archived = !was; }); },
+  newgroup: () => ask("Name the new group", () => [], (q) => ({ l: `Create “${esc(q)}”`, s: "", i: "plus", h: q, run: () => { const g = makeGroup(q, []); change(`Created ${q}`, () => { S.groups = [g, ...S.groups]; }); go(groupUrl(g)); } })),
+  togroup: (el) => toGroup(el.dataset.id ? [el.dataset.id] : [...S.picked]),
+  depend: (el) => {
+    const p = find(el.dataset.id!)!, no = new Set([refOf(p).toLowerCase(), ...dependents(refOf(p)), ...dependencies(p).map((d) => d.ref.toLowerCase())]), near = new Set(groupsOf(p).flatMap((g) => g.prs.map((r) => r.toLowerCase())));
+    // Its own group first; a PR that already waits on this one would make a circle.
+    ask(`${shortRef(refOf(p))} depends on…`, () => prHits([...own(), ...everyone().filter((x) => !isMine(x))].filter((x) => !no.has(refOf(x).toLowerCase())).sort((x, y) => +near.has(refOf(y).toLowerCase()) - +near.has(refOf(x).toLowerCase())), (x) => change(`Now waits for ${shortRef(refOf(x))}`, () => { S.needs = [...S.needs, { pr: refOf(p), on: refOf(x) }]; })));
+  },
+  unlink: (el) => change("Dependency removed", () => { S.needs = S.needs.filter((n) => !(sameRef(n.pr, el.dataset.id!) && sameRef(n.on, el.dataset.text!))); }),
+  grip: () => {},
+  keys: () => { const d = $<HTMLDialogElement>("#palette"); S.menu = ""; render(); d.innerHTML = `<div class="keys"><h2>Keyboard shortcuts</h2><dl>${[["⌘ K", "Go to anything"], ["1 – 4", "Overview, pull requests, groups, repositories"], ["j  k", "Next, previous"], ["↵", "Open; again for GitHub"], ["Esc", "Close, or go back"], ["/", "Filter"], ["x", "Select"], ["c", "Copy the link"], ["g", "Add to a group"], ["d", "Depends on…"], ["r", "Update now"]].map(([k, l]) => `<dt><kbd>${k}</kbd></dt><dd>${l}</dd>`).join("")}</dl></div>`; d.showModal(); },
+};
+
+// ----------------------------------------------------------------- events --
+
 document.addEventListener("click", (e) => {
   const t = e.target as HTMLElement, b = t.closest<HTMLElement>("[data-do]"), l = t.closest("a");
+  tipBox.hidden = true;
   if (t.id === "palette") return $<HTMLDialogElement>("#palette").close();
-  if (b) { DOES[b.dataset.do!]?.(b); return; }
-  if (l && !l.target && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); $<HTMLDialogElement>("#palette").close(); return go(l.getAttribute("href")!); }
-  const row = t.closest<HTMLElement>("tbody tr[data-ref]");
-  if (row && !l && !t.closest("input") && !getSelection()?.toString()) return go(prUrl(find(row.dataset.ref!)!));
+  if (b) return DOES[b.dataset.do!]?.(b);
+  if (l) { if (!l.target && !("hard" in l.dataset) && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); go(l.getAttribute("href")!); } return; }
+  const tr = t.closest<HTMLElement>("tr[data-ref], tr[data-href]");
+  if (tr && !t.closest("input") && !getSelection()?.toString()) return go(tr.dataset.href ?? prUrl(find(tr.dataset.ref!)!));
   if (S.menu && !t.closest(".menu")) { S.menu = ""; render(); }
 });
-document.addEventListener("change", (e) => {
-  const t = e.target as HTMLSelectElement;
-  if (t.id === "mode") { S.mode = t.value as Mode; render(); }
-  if (t.id === "theme") { localStorage.setItem("mock-theme", t.value); paint(); }
-});
+document.addEventListener("change", (e) => { const t = e.target as HTMLSelectElement; if (t.id === "mode") { S.mode = t.value as Mode; render(); } });
 document.addEventListener("input", (e) => {
   const t = e.target as HTMLInputElement;
-  if (t.id === "q") { S.q = t.value; render(); }
-  if (t.id === "pq") { hit = 0; palette(t.value); }
+  if (t.id === "q") { history.replaceState(null, "", here({ q: t.value })); render(); }
+  if (t.id === "pq") { hit = 0; draw(); }
+});
+const reorder = (ref: string, to: number, quiet = false) => {
+  const g = S.groups.find((x) => x.id === route().id); if (!g) return;
+  const order = inOrder(g).map(refOf), from = order.indexOf(ref);
+  if (to < 0 || to >= order.length || from === to) return;
+  const move = () => { const x = S.groups.find((y) => y.id === g.id)!; order.splice(to, 0, order.splice(from, 1)[0]); x.prs = [...order, ...stats(g).missing]; x.sort = "custom"; };
+  quiet ? (move(), render()) : change("Order saved as custom", move);
+};
+document.addEventListener("pointerdown", (e) => {
+  const grip = (e.target as HTMLElement).closest<HTMLElement>(".grip"); if (!grip || e.button) return;
+  e.preventDefault(); grip.focus();
+  const ref = grip.dataset.text!, before = structuredClone({ groups: S.groups, needs: S.needs }), first = $$(".line li").findIndex((x) => x.dataset.ref === ref);
+  S.drag = ref; tipBox.hidden = true;
+  const over = (ev: PointerEvent) => { const i = $$(".line li").findIndex((x) => { const b = x.getBoundingClientRect(); return ev.clientY >= b.top && ev.clientY < b.bottom; }); if (i >= 0) reorder(ref, i, true); if (ev.clientY < 90) scrollBy(0, -12); if (ev.clientY > innerHeight - 90) scrollBy(0, 12); };
+  const end = (undo = false) => {
+    removeEventListener("pointermove", over); removeEventListener("pointerup", drop); removeEventListener("pointercancel", cancel); removeEventListener("keydown", esc2, true); S.drag = "";
+    const last = $$(".line li").findIndex((x) => x.dataset.ref === ref);
+    if (undo) Object.assign(S, before); else if (last !== first) toast("Order saved as custom", () => { Object.assign(S, before); relink(); render(); });
+    relink(); render();
+  };
+  const drop = () => end(), cancel = () => end(true), esc2 = (k: KeyboardEvent) => { if (k.key === "Escape") { k.stopPropagation(); end(true); } };
+  addEventListener("pointermove", over); addEventListener("pointerup", drop); addEventListener("pointercancel", cancel); addEventListener("keydown", esc2, true);
 });
 document.addEventListener("keydown", (e) => {
   const t = e.target as HTMLElement, d = $<HTMLDialogElement>("#palette"), r = route();
-  if ((e.metaKey || e.ctrlKey) && e.key === "k") { e.preventDefault(); hit = 0; return d.open ? d.close() : palette(); }
+  if ((e.metaKey || e.ctrlKey) && e.key === "k") { e.preventDefault(); return d.open ? d.close() : goTo(); }
   if (d.open) {
-    const q = $<HTMLInputElement>("#pq").value, n = hits(q).length;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); hit = n ? (hit + (e.key === "ArrowDown" ? 1 : n - 1)) % n : 0; palette(q); }
-    if (e.key === "Enter") { e.preventDefault(); const h = hits(q)[hit]; if (h) { d.close(); go(h.to); } }
+    const n = $("#pq") ? hits().length : 0;
+    if (n && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); hit = (hit + (e.key === "ArrowDown" ? 1 : n - 1)) % n; draw(); }
+    if (n && e.key === "Enter") { e.preventDefault(); choose(hit); }
     return;
   }
-  if (/INPUT|SELECT|TEXTAREA/.test(t.tagName) || e.metaKey || e.ctrlKey || e.altKey) { if (e.key === "Escape") t.blur(); return; }
-  if ("123".includes(e.key)) return go(url(NAMES[+e.key - 1][0]));
-  if (e.key === "/") { e.preventDefault(); return $("#q") ? $("#q").focus() : palette(); }
-  const rows = [...document.querySelectorAll<HTMLElement>(".pane .item[data-ref], tbody tr[data-ref], .train .car")], cur = r.q.get("pr") ?? $("tr.cursor")?.dataset.ref ?? "", at = rows.findIndex((x) => x.dataset.ref === cur);
-  if ((e.key === "j" || e.key === "k") && rows.length) {
-    const x = rows[Math.max(0, Math.min(rows.length - 1, at < 0 ? 0 : at + (e.key === "j" ? 1 : -1)))];
-    if (r.o === "b") { rows[at]?.classList.remove("cursor"); x.classList.add("cursor"); x.scrollIntoView({ block: "nearest" }); }
-    else { go(prUrl(find(x.dataset.ref!)!), !!cur); $(r.o === "a" ? ".item.on" : ".car.on")?.scrollIntoView({ block: "nearest" }); }
+  if (/INPUT|SELECT|TEXTAREA/.test(t.tagName) && (t as HTMLInputElement).type !== "checkbox") { if (e.key === "Escape") t.blur(); return; }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (t.dataset?.do === "grip" && (e.key === "ArrowUp" || e.key === "ArrowDown")) { e.preventDefault(); return reorder(t.dataset.text!, $$(".line li").findIndex((x) => x.dataset.ref === t.dataset.text) + (e.key === "ArrowDown" ? 1 : -1)); }
+  if (/^[1-4]$/.test(e.key)) return go(`/${NAV[+e.key - 1][0]}`);
+  if (e.key === "/") { e.preventDefault(); return $("#q") ? $("#q").focus() : goTo(); }
+  if (e.key === "?") return DOES.keys(t);
+  if (e.key === "r") return DOES.refresh(t);
+  const items = $$(".pane .item, tbody tr[data-ref], .line li"), open = r.q.get("pr") ?? "", cur = open || $(".cursor")?.dataset.ref || "", at = items.findIndex((x) => x.dataset.ref === cur);
+  if ((e.key === "j" || e.key === "k") && items.length) {
+    const x = items[Math.max(0, Math.min(items.length - 1, at < 0 ? 0 : at + (e.key === "j" ? 1 : -1)))];
+    if (open) go(prUrl(find(x.dataset.ref!)!), true);
+    else { items[at]?.classList.remove("cursor"); x.classList.add("cursor"); x.scrollIntoView({ block: "nearest" }); }
+    return;
   }
-  const p = find(cur) ?? (r.page === "pr" ? find(r.arg) : undefined);
-  if (e.key === "Enter" && p && t.tagName !== "A" && t.tagName !== "BUTTON") r.o === "b" && r.page !== "pr" ? go(prUrl(p)) : window.open(p.url, "_blank", "noreferrer");
-  if (e.key === "x" && r.o === "b" && p) { S.picked.has(cur) ? S.picked.delete(cur) : S.picked.add(cur); render(); $(`tr[data-ref="${cur}"]`)?.classList.add("cursor"); }
-  if (e.key === "c" && p) navigator.clipboard.writeText(p.url).then(() => toast("Copied the link"), () => toast("The browser blocked copying"));
-  if (e.key === "Escape") { if (S.menu) { S.menu = ""; render(); } else if (r.q.get("pr")) go(url(r.o, r.page, r.arg)); else if (r.page === "pr") go(url("b")); }
+  const p = find(cur);
+  if (p && e.key === "Enter" && !/^(A|BUTTON|SUMMARY)$/.test(t.tagName)) open ? window.open(p.url, "_blank", "noreferrer") : go(prUrl(p));
+  if (p && e.key === "x" && !open && r.page === "prs") { DOES.pick(Object.assign(document.createElement("i"), {}) && ({ dataset: { text: refOf(p) } } as unknown as HTMLElement)); $$("tbody tr[data-ref]").find((x) => x.dataset.ref === cur)?.classList.add("cursor"); }
+  if (p && e.key === "c") navigator.clipboard.writeText(p.url).then(() => toast("Copied the link"), () => toast("The browser blocked copying"));
+  if (p && e.key === "g") { e.preventDefault(); toGroup([refOf(p)]); }
+  if (p && e.key === "d") { e.preventDefault(); DOES.depend({ dataset: { id: refOf(p) } } as unknown as HTMLElement); }
+  if (e.key === "Escape") { if (S.menu) { S.menu = ""; render(); } else if (S.picked.size) DOES.unpick(t); else if (open) go(here({ pr: "" })); else if (r.id) go("/groups"); }
 });
 addEventListener("popstate", render);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
-paint(); render(); load();
+document.addEventListener("error", (e) => { const i = e.target as HTMLElement; if (i.tagName === "IMG" && i.parentElement?.dataset.tip) i.remove(); }, true);
 
-// One tooltip for everything with data-tip, on hover and on keyboard focus.
 const tipBox = Object.assign(document.createElement("div"), { id: "tip", hidden: true });
 document.body.append(tipBox);
 const showTip = (e: Event) => {
   const el = (e.target as HTMLElement).closest?.<HTMLElement>("[data-tip]");
-  tipBox.hidden = !el;
-  if (!el) return;
+  tipBox.hidden = !el || !!S.drag;
+  if (tipBox.hidden || !el) return;
   tipBox.textContent = el.dataset.tip!;
   const b = el.getBoundingClientRect(), w = tipBox.offsetWidth, h = tipBox.offsetHeight;
   tipBox.style.left = `${Math.max(8, Math.min(innerWidth - w - 8, b.left + b.width / 2 - w / 2))}px`;
   tipBox.style.top = `${b.bottom + h + 12 > innerHeight ? b.top - h - 7 : b.bottom + 7}px`;
 };
 document.addEventListener("mouseover", showTip);
-document.addEventListener("focusin", showTip);
-// A picture that can't load falls back to the person's initial.
-document.addEventListener("error", (e) => { const i = e.target as HTMLElement; if (i.tagName === "IMG" && i.parentElement) i.replaceWith(i.parentElement.dataset.tip![0].toUpperCase()); }, true);
-document.addEventListener("click", () => (tipBox.hidden = true));
+document.addEventListener("focusin", (e) => { if ((e.target as HTMLElement).matches?.(":focus-visible")) showTip(e); });
+paint(); render(); load();
