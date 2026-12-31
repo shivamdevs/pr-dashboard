@@ -33,9 +33,11 @@ let askedRefs = new Set<string>();
 let me = new Set<string>();
 function index() {
   known = new Map();
+  // Lookups first, then the lists, which are refreshed more often: on the same updatedAt
+  // (resolving a thread doesn't move it) the list's copy wins, unless it lacks the details.
   const put = (p: PR) => {
     const k = refOf(p).toLowerCase(), had = known.get(k);
-    if (!had || p.updatedAt > had.updatedAt || (p.updatedAt === had.updatedAt && had.partial && !p.partial)) known.set(k, p);
+    if (!had || p.updatedAt > had.updatedAt || (p.updatedAt === had.updatedAt && (!p.partial || had.partial))) known.set(k, p);
   };
   store.refs.forEach(put);
   for (const e of store.lists.values()) e.prs.forEach(put);
@@ -133,7 +135,9 @@ const here = (patch: Record<string, string>, path = location.pathname) => {
   for (const [k, v] of Object.entries(patch)) v ? s.set(k, v) : s.delete(k);
   return path + (s.size ? `?${s}` : "");
 };
-const groupUrl = (g: Group, pr?: PR) => here(pr ? { pr: refOf(pr) } : {}, `/groups/${encodeURIComponent(g.id)}`);
+// A group's page, or a PR open beside it. Without a PR it's the bare page: here() would
+// keep the current ?pr= when already on that group.
+const groupUrl = (g: Group, pr?: PR) => (pr ? here({ pr: refOf(pr) }, `/groups/${encodeURIComponent(g.id)}`) : `/groups/${encodeURIComponent(g.id)}`);
 const prUrl = (p: PR) => {
   const r = route();
   if (r.page === "prs" || (r.page === "groups" && r.id)) return here({ pr: refOf(p) });
@@ -411,7 +415,8 @@ function render() {
 
 const fail = (e: unknown) => notify((e as Error)?.message || "That didn't work");
 const toast = (text: string, undo?: () => Promise<unknown>) => notify(text, undo ? "Undo" : undefined, undo && (() => void undo().catch(fail)));
-// Every change says what it did, and can be taken back.
+// Every change says what it did. One that adds or moves something can be taken back;
+// one that removes something asks first instead (and has no Undo).
 async function change(text: string, run: () => Promise<unknown>, undo?: () => Promise<unknown>) {
   try {
     await run();
@@ -431,13 +436,20 @@ const newGroup = (name: string, refs: string[], open = false) => {
   let made: Group | undefined;
   return change(`Created ${name}`, async () => { made = await createGroup(name, "", refs); if (open) go(groupUrl(made)); }, async () => { if (!made) return; await deleteGroup(made.id); if (route().id === made.id) go("/groups"); });
 };
-function drop(id: string, refs: string[]) {
+async function drop(id: string, refs: string[]) {
   const g = groupById(id);
-  if (!g) return;
-  const before = [...g.prs];
+  if (!g) return false;
+  const what = refs.length > 1 ? plural(refs.length, "PR") : shortRef(refs[0]);
+  const ok = await confirmAction({
+    title: `Remove ${what} from ${short(g)}?`,
+    body: `${refs.length > 1 ? `${refs.map((r) => shortRef(r)).join(", ")} leave the group. ` : ""}The pull request${refs.length > 1 ? "s stay" : " stays"} as ${refs.length > 1 ? "they are" : "it is"} on GitHub, and you can add ${refs.length > 1 ? "them" : "it"} back with Add PR.`,
+    action: "Remove", iconName: "x", ready: true,
+  });
+  if (!ok) return false;
   S.picked.clear();
   if (refs.some((x) => sameRef(x, q("pr"))) && route().page === "groups") go(here({ pr: "" }));
-  change(`Removed ${refs.length > 1 ? plural(refs.length, "PR") : shortRef(refs[0])} from ${short(g)}`, () => patchGroup(id, { remove: refs }), () => patchGroup(id, { add: refs, order: before }));
+  await change(`Removed ${what} from ${short(g)}`, () => patchGroup(id, { remove: refs }));
+  return true;
 }
 // The groups every selected PR is in.
 const shared = () => active().filter((g) => S.picked.size && [...S.picked].every((r) => g.prs.some((x) => sameRef(x, r))));
@@ -551,14 +563,9 @@ const DOES: Record<string, (el: HTMLElement) => void> = {
     if (!g) return;
     S.menu = "";
     render();
-    const ok = await confirmAction({ title: `Delete the group ${g.name}?`, body: `The group and its list of ${plural(g.prs.length, "pull request")} go. The pull requests stay as they are on GitHub. To keep it out of the way instead, archive it.`, action: "Delete group" });
+    const ok = await confirmAction({ title: `Delete the group ${g.name}?`, body: `The group and its list of ${plural(g.prs.length, "pull request")} go, and this can't be undone. The pull requests stay as they are on GitHub. To keep it out of the way instead, archive it.`, action: "Delete group" });
     if (!ok) return;
-    const was = { ...g, prs: [...g.prs] };
-    change(`Deleted ${short(g)}`, async () => { await deleteGroup(g.id); go("/groups"); }, async () => {
-      const back = await createGroup(was.name, was.description, was.prs);
-      if (was.archived || was.sort) await patchGroup(back.id, { archived: was.archived, sort: was.sort });
-      go(groupUrl(back));
-    });
+    change(`Deleted ${short(g)}`, async () => { await deleteGroup(g.id); go("/groups"); });
   },
   newgroup: () => ask("Name the new group", () => [], (name) => ({ l: `Create “${esc(name)}”`, s: "", i: "plus", h: name, run: () => newGroup(name, [], true) })),
   suggested: (el) => { const s = suggestions().find((x) => x.key === el.dataset.text); if (s) newGroup(s.name, s.prs.map(refOf), true); },
@@ -572,18 +579,21 @@ const DOES: Record<string, (el: HTMLElement) => void> = {
     // Its own group first; a PR that already waits on this one would make a circle.
     ask(`${shortRef(refOf(p))} depends on…`, () => prHits(anyPr().filter((x) => !no.has(refOf(x).toLowerCase())).sort((x, y) => +near.has(refOf(y).toLowerCase()) - +near.has(refOf(x).toLowerCase())), (x) => link(refOf(x))), (text) => typedRef(text, (r) => (no.has(r.toLowerCase()) ? toast("That would make a circle") : link(r))));
   },
-  unlink: (el) => { const pr = el.dataset.id!, on = el.dataset.text!; change("Dependency removed", () => patchNeeds(pr, { remove: [on] }), () => patchNeeds(pr, { add: [on] })); },
-  drop: (el) => drop(el.dataset.id!, el.dataset.text!.split(" ")),
+  unlink: async (el) => {
+    const pr = el.dataset.id!, on = el.dataset.text!;
+    const ok = await confirmAction({ title: `Remove this dependency?`, body: `${shortRef(pr)} will no longer wait for ${shortRef(on)} to merge. You can add it back under Depends on.`, action: "Remove", iconName: "x", ready: true });
+    if (ok) change("Dependency removed", () => patchNeeds(pr, { remove: [on] }));
+  },
+  drop: (el) => void drop(el.dataset.id!, el.dataset.text!.split(" ")),
   untrack: async (el) => {
     const repo = el.dataset.text!, n = list("open:all").prs.filter((p) => p.repo === repo).length || own().filter((p) => p.repo === repo).length;
     const ok = await confirmAction({ title: `Stop tracking ${repo}?`, body: `${n ? `Its ${plural(n, "open pull request")} will leave the dashboard. ` : ""}Groups keep their pull requests from it. Nothing changes on GitHub, and you can add it back.`, action: "Stop tracking" });
     if (!ok) return;
-    const before = store.tracked.find((t) => t.repo === repo);
     change(`Stopped tracking ${repo}`, async () => {
       store.tracked = (await api("/api/tracked", { method: "DELETE", body: { repo } })).tracked;
       for (const e of store.lists.values()) e.prs = e.prs.filter((p) => p.repo !== repo);
       reloadLists();
-    }, before && (async () => { store.tracked = (await api("/api/tracked", { method: "POST", body: { repos: [before] } })).tracked; reloadLists(); }));
+    });
   },
   grip: () => {},
   keys: () => {
@@ -706,7 +716,11 @@ document.addEventListener("keydown", (e) => {
   if (p && e.key === "d") { e.preventDefault(); return DOES.depend(el({ id: refOf(p) })); }
   if (e.key === "Backspace" || e.key === "Delete") {
     const g = inTable && S.picked.size ? shared()[0]?.id : r.page === "groups" ? r.id : "";
-    if (g && many.length) { const next = refs[at + 1] ?? refs[at - 1] ?? ""; e.preventDefault(); drop(g, many); if (!open && !inTable) { S.cursor = next; render(); } }
+    if (g && many.length) {
+      const next = refs[at + 1] ?? refs[at - 1] ?? "";
+      e.preventDefault();
+      drop(g, many).then((ok) => { if (ok && !open && !inTable) { S.cursor = next; render(); } });
+    }
     return;
   }
   if (e.key === "Escape") {
