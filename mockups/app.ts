@@ -1,5 +1,5 @@
 // The overhaul, second round: one app from the pages picked in the first.
-//   /              the overview, in two designs to choose from: Focus and Board
+//   /              what to do now, then the rest by kind of work
 //   /prs           the table: views, filters, bulk actions
 //   /groups        the groups, and /groups/<id> one group's merge order
 // A PR opens beside whichever list it was clicked in (?pr=owner/repo#1).
@@ -18,7 +18,7 @@ const saved = (k: string, d: string) => localStorage.getItem(`mock-${k}`) ?? d;
 const S = {
   mine: [] as PR[], all: [] as PR[], refs: [] as PR[], groups: [] as Group[], needs: [] as Need[], tracked: [] as Tracked[], me: [] as string[], running: [] as Running[],
   at: "", error: "", ready: false, jobs: new Map<number, string>(), warn: "", mergedPrs: null as PR[] | null, cursor: "", anchor: "", allLoaded: false, mode: "live" as Mode,
-  sort: "attention", dir: 1, picked: new Set<string>(), open: new Set<string>(), menu: "", drafts: saved("drafts", "1") === "1", bots: saved("bots", "0") === "1", archived: false, drag: "",
+  sort: "attention", dir: 1, picked: new Set<string>(), menu: "", drafts: saved("drafts", "1") === "1", bots: saved("bots", "0") === "1", archived: false, drag: "",
 };
 let links: Links = { of: new Map(), neededBy: new Map() };
 useLinks(() => links);
@@ -279,49 +279,23 @@ function prsPage(sel?: PR) {
 
 // --------------------------------------------------------- overview, others --
 
-const OVERVIEWS: [string, string][] = [["focus", "Focus"], ["board", "Board"]];
-const overview = () => (saved("overview", "focus") === "board" ? boardPage() : focusPage());
-const DAY = 864e5, dayOf = (t: number) => new Date(t).toLocaleDateString("en-CA");
-const nice = (t: number) => new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short" });
-// Four weeks of merges, one column a day.
-function merges() {
-  if (!S.mergedPrs) return `<div class="skel"><b></b></div>`;
-  const by = new Map<string, number>(), now = Date.now(), days = Array.from({ length: 28 }, (_, i) => now - (27 - i) * DAY);
-  for (const p of S.mergedPrs) { const d = dayOf(+new Date(p.mergedAt!)); by.set(d, (by.get(d) ?? 0) + 1); }
-  const n = days.map((d) => by.get(dayOf(d)) ?? 0), max = Math.max(1, ...n), total = n.reduce((x, y) => x + y, 0), top = n.indexOf(max);
-  return `<p class="sub"><b>${total}</b> in 4 weeks</p><div class="cols" role="img" aria-label="${esc(`Merged per day: ${days.map((d, i) => (n[i] ? `${nice(d)} ${n[i]}` : "")).filter(Boolean).join(", ") || "none"}`)}">${n.map((v, i) => `<span${tip(`${nice(days[i])}: ${v ? `${v} merged` : "none"}`, false)}>${i === top && total ? `<em>${v}</em>` : ""}<i style="height:${v ? Math.max(4, (v / max) * 56) : 0}px"></i></span>`).join("")}</div><div class="axis"><span>${nice(days[0])}</span><span>Today</span></div>`;
-}
-const adds = (p: PR) => ["ci", "threads", "changes"].includes(step(p).key) ? `<span class="tone ${step(p).tone}">${esc(step(p).label)}</span>` : "";
-const place = (p: PR) => `${ref(p)}${groupsOf(p)[0] ? `<span class="sub">${esc(short(groupsOf(p)[0]))}</span>` : ""}`;
-const whyNow = (p: PR) => { const n = unblocks(p); return n ? `${plural(n, "PR")} ${n === 1 ? "is" : "are"} waiting on this` : step(p).key === "ready" ? "Approved and passing" : step(p).key === "ci" ? ciText(p) : ""; };
-// One thing to do now, then the rest in the order that frees the most.
-function focusPage() {
-  const todo = S.mode === "clear" ? [] : [...own().filter(needsYou), ...asked()].sort(byImpact), [now, ...rest] = todo, still = own().filter((p) => WAITING.includes(step(p).key));
-  const on = [["after", "on another PR"], ["review", "on a review"], ["running", "on CI"], ["blocked", "blocked by a rule"], ["checking", "on GitHub"]].map(([k, l]) => [still.filter((p) => step(p).key === k).length, l] as const).filter((x) => x[0]);
-  const up = S.running.filter((x) => x.state === "running");
-  return `<div class="wide ov focus"><div class="lead">
-      ${now ? `<section class="now" data-ref="${esc(refOf(now))}"><span class="eyebrow">Do this now</span><h1>${a(prUrl(now), title(now))}</h1><p>${place(now)}${adds(now)}</p><div class="tools">${act(now)}${whyNow(now) ? `<span class="sub">${esc(whyNow(now))}</span>` : ""}</div></section>` : `<section class="now calm">${icon("check")}<h1>Nothing needs you</h1><p class="sub">${still.length ? `${plural(still.length, "PR")} moving without you.` : "No open work is waiting."}</p></section>`}
-      ${rest.length ? `<h2>Then <span class="num">${rest.length}</span></h2><ol class="then">${rest.map((p) => `<li data-ref="${esc(refOf(p))}">${node(p)}<span class="two">${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}<span class="under">${place(p)}${["ci", "threads"].includes(step(p).key) ? adds(p) : ""}</span></span>${frees(p)}${act(p).replace("btn primary", "btn")}</li>`).join("")}</ol>` : ""}
-    </div><aside>
-      ${still.length ? `<section><h2>${a(here({ view: "waiting" }, "/prs"), "Waiting", "quiet")}<span class="num">${still.length}</span></h2><ul class="facts-list">${on.map(([n, l]) => `<li><b class="num">${n}</b>${l}</li>`).join("")}</ul></section>` : ""}
-      <section><h2>${a("/groups", "Groups", "quiet")}</h2>${active().map((g) => a(groupUrl(g), `<span class="t">${esc(short(g))}</span>${bar(g)}`, "prog-row")).join("") || `<button class="btn small" data-do="newgroup">${icon("plus")}New group</button>`}</section>
-      <section><h2>Merged</h2>${merges()}</section>
-      ${up.length ? `<section><h2>Running on this Mac<span class="num">${up.length}</span></h2>${up.slice(0, 5).map((x) => out(x.url, `<span class="mark good">${icon("dot")}</span><span class="t">${esc(x.name)}</span>`, "prog-row")).join("")}${up.length > 5 ? `<p class="sub">${up.length - 5} more</p>` : ""}</section>` : ""}
-    </aside></div>`;
-}
-// Every open PR by the stage it is at, left to right towards merged.
-const STAGES: [string, string, string, string[]][] = [["draft", "Drafts", "Not ready for anyone yet", ["draft"]], ["fix", "Fix", "Conflicts, failing CI, answers owed", ["conflicts", "ci", "changes", "threads", "behind"]], ["review", "Review", "Needs a review, or has one coming", ["asked", "request", "review"]], ["waiting", "Waiting", "On CI, a rule or another PR", ["running", "blocked", "checking", "after", "loading"]], ["ready", "Ready", "Approved and passing", ["ready"]]];
-function boardPage() {
-  const all = [...own(), ...asked()], week = (S.mergedPrs ?? []).filter((p) => Date.now() - +new Date(p.mergedAt!) < 14 * DAY).sort((x, y) => y.mergedAt!.localeCompare(x.mergedAt!));
-  const card = (p: PR) => `<div class="card" data-ref="${esc(refOf(p))}">${a(prUrl(p), `<span class="t2">${title(p)}</span>`, "name")}<span class="under">${ref(p)}${frees(p)}</span>${yours(p) ? adds(p) + act(p).replace("btn primary", step(p).key === "ready" ? "btn primary" : "btn") : `<span class="tone ${step(p).tone}">${esc(step(p).label)}</span>`}</div>`;
-  const pile = (key: string, prs: PR[]) => {
-    const sets = new Map<string, PR[]>();
-    for (const p of [...prs].sort(byImpact)) { const g = groupsOf(p)[0]?.id ?? ""; sets.set(g, [...(sets.get(g) ?? []), p]); }
-    return [...sets].map(([id, list]) => { const g = S.groups.find((x) => x.id === id), k = `${key}:${id}`, open = S.open.has(k), show = open || list.length < 4 ? list : list.slice(0, 2);
-      return `<div class="pile">${g ? a(groupUrl(g), esc(short(g)), "quiet") : `<span class="sub">No group</span>`}${show.map(card).join("")}${list.length > 3 ? `<button class="btn small" data-do="pile" data-text="${esc(k)}">${open ? "Show fewer" : `${list.length - 2} more`}</button>` : ""}</div>`; }).join("");
-  };
-  return `<div class="wide ov board">${STAGES.map(([k, l, why, keys]) => { const prs = all.filter((p) => keys.includes(step(p).key)); return prs.length || k !== "draft" ? `<section><h2><span${tip(why, false)}>${l}</span><span class="num">${prs.length}</span></h2>${prs.length ? pile(k, prs) : `<p class="none">None</p>`}</section>` : ""; }).join("")}
-    <section class="done"><h2><span${tip("In the last two weeks", false)}>Merged</span><span class="num">${S.mergedPrs ? week.length : "…"}</span></h2>${week.slice(0, 8).map((p) => out(p.url, `<span class="t">${title(p)}</span><span class="under">${ref(p)}<span class="num">${age(p.mergedAt!)}</span></span>`, "card")).join("") || `<p class="none">None</p>`}${week.length > 8 ? `<p class="sub">${week.length - 8} more</p>` : ""}</section></div>`;
+// The overview: one thing to do now and what it frees, then the rest by kind of work.
+const KINDS: Record<string, string> = { ready: "Merge", conflicts: "Fix conflicts", ci: "Fix CI", changes: "Make changes", threads: "Answer threads", asked: "Review", request: "Ask for a review", behind: "Update branch", draft: "Finish drafts" };
+const ON: Record<string, string> = { after: "on another PR", review: "on a review", running: "on CI", blocked: "on a rule", checking: "on GitHub" };
+function overview() {
+  const todo = S.mode === "clear" ? [] : [...own().filter(needsYou), ...asked()].sort(byImpact), [now, ...rest] = todo, still = own().filter((p) => WAITING.includes(step(p).key)), g = now && groupsOf(now)[0];
+  const held = now ? new Set(dependents(refOf(now))) : new Set<string>(), freed = mergeOrder([...held].map(find).filter((p): p is PR => p?.state === "open"));
+  // Ready ones first: they take one click.
+  const kinds = new Map<string, PR[]>(rest.some((p) => step(p).key === "ready") ? [["ready", []]] : []); for (const p of rest) kinds.set(step(p).key, [...(kinds.get(step(p).key) ?? []), p]);
+  const waits = Object.entries(ON).map(([k, l]) => [still.filter((p) => step(p).key === k).length, l] as const).filter((x) => x[0]);
+  const month = S.mergedPrs?.filter((p) => Date.now() - +new Date(p.mergedAt!) < 28 * 864e5).length;
+  // The number is what tells two rows of the same kind apart.
+  const note = (p: PR) => { const k = step(p).key; return k === "threads" ? `${p.threads.unresolved} open` : k === "ci" ? `${p.ci.counts.fail || p.ci.counts.cancelled} ${p.ci.counts.fail ? "failed" : "cancelled"}` : ""; };
+  return `<div class="ov home"><header><h1>${todo.length ? `${plural(todo.length, "pull request")} ${todo.length === 1 ? "needs" : "need"} you` : "Nothing needs you"}</h1><p>${month === undefined ? "" : `${month} merged in 4 weeks`}</p></header>
+    ${now ? `<section class="now" data-ref="${esc(refOf(now))}"><div class="top-line">${node(now)}<div><h2>${a(prUrl(now), title(now))}</h2><p>${ref(now)}${g ? a(groupUrl(g), esc(short(g)), "quiet") : ""}${note(now) ? `<span>${note(now)}</span>` : ""}</p></div>${act(now)}</div>
+      ${freed.length ? `<div class="frees-line"><span>Unblocks ${freed.length}</span><div class="chainlet">${freed.map((p, i) => a(prUrl(p), icon(step(p).icon), `dot ${step(p).tone} ${joined(freed, i) ? "linked" : ""}`, tip(`#${p.number} ${p.title}\n${step(p).label}`))).join("")}</div></div>` : ""}</section>` : ""}
+    ${[...kinds].map(([k, prs]) => `<section class="kind"><h2><span class="tone ${step(prs[0]).tone}">${icon(step(prs[0]).icon)}</span>${KINDS[k] ?? step(prs[0]).label}</h2><ul>${prs.map((p) => `<li data-ref="${esc(refOf(p))}">${a(prUrl(p), `<span class="t">${title(p)}</span>`, "name")}${note(p) ? `<span class="note">${note(p)}</span>` : ""}${frees(p)}${ref(p)}${out(p.url + (DO[k]?.[1] ?? ""), icon("external"), "icon-btn", tip(`${DO[k]?.[0] ?? "Open"} on GitHub`))}</li>`).join("")}</ul></section>`).join("")}
+    ${waits.length ? `<section class="kind quiet-kind"><h2><span class="tone neutral">${icon("hourglass")}</span>Waiting</h2><ul><li>${a(here({ view: "waiting" }, "/prs"), `<span class="t">${waits.map(([n, l]) => `${n} ${l}`).join(", ")}</span>`, "name")}</li></ul></section>` : ""}</div>`;
 }
 function groupsPage() {
   const tr = (g: Group) => { const s = stats(g), n = g.archived || S.mode === "clear" ? undefined : s.prs.filter(yours).sort(byImpact)[0]; return `<tr data-href="${esc(groupUrl(g))}"><td class="g-name">${a(groupUrl(g), `<span class="t">${esc(short(g))}</span>`, "name")}<span class="t sub">${esc(about(g))}</span></td><td class="g-status">${g.archived ? "" : `<span class="step ${s.status.tone}">${icon(s.status.icon)}<span>${esc(s.status.label)}</span></span>`}</td><td class="g-next">${n ? a(groupUrl(g, n), `<span class="tone ${step(n).tone}">${esc(step(n).label)}</span>${ref(n)}`, "quiet") : ""}</td><td class="prog">${g.archived ? `<span class="num">${plural(g.prs.length, "PR")}</span>` : bar(g)}</td><td class="num g-when">${ago(g.updatedAt)}</td></tr>`; };
@@ -354,7 +328,7 @@ function render() {
   else { scrollTo(0, 0); S.cursor = ""; }
   if (sel && app.dataset.pr !== prKey) $(".item.on")?.scrollIntoView({ block: "nearest" });
   app.dataset.key = key; app.dataset.pr = prKey;
-  $("#mock").innerHTML = `<b>Mockup</b>${r.page ? "" : `<span class="seg">${OVERVIEWS.map(([k, l]) => `<button data-do="overview" data-text="${k}" class="${saved("overview", "focus") === k ? "on" : ""}">${l}</button>`).join("")}</span>`}<select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select><span class="sub">Changes stay in this tab</span><a class="quiet" href="/a" data-hard>Round one</a>`;
+  $("#mock").innerHTML = `<b>Mockup</b><select id="mode" aria-label="State to show">${MODES.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select><span class="sub">Changes stay in this tab</span><a class="quiet" href="/a" data-hard>Round one</a>`;
   $<HTMLSelectElement>("#mode").value = S.mode;
   if (S.cursor) { const c = $$(ROWS).find((x) => x.dataset.ref === S.cursor); c ? c.classList.add("cursor") : (S.cursor = ""); if (c && rowed && c.tagName === "TR") c.focus({ preventScroll: true }); }
   if (was === "q") { const q = $<HTMLInputElement>("#q"); q?.focus(); q?.setSelectionRange(q.value.length, q.value.length); }
@@ -436,8 +410,6 @@ const DOES: Record<string, (el: HTMLElement) => void> = {
   },
   unlink: (el) => change("Dependency removed", () => { S.needs = S.needs.filter((n) => !(sameRef(n.pr, el.dataset.id!) && sameRef(n.on, el.dataset.text!))); }),
   drop: (el) => drop(el.dataset.id!, el.dataset.text!.split(" ")),
-  overview: (el) => { localStorage.setItem("mock-overview", el.dataset.text!); go("/"); },
-  pile: (el) => { const k = el.dataset.text!; S.open.has(k) ? S.open.delete(k) : S.open.add(k); render(); },
   grip: () => {},
   keys: () => { const d = $<HTMLDialogElement>("#palette"); S.menu = ""; render(); d.innerHTML = `<div class="keys"><h2>Keyboard shortcuts</h2><dl>${[["⌘ K", "Go to anything"], ["1 – 4", "Switch page"], ["/", "Filter, then ↓ into the list"], ["r", "Update now"], ["↑ ↓", "Move, also j and k"], ["Home End", "First, last"], ["↵", "Open; again for GitHub"], ["o", "Open on GitHub"], ["Esc", "Step back"], ["Space", "Select, also x"], ["⇧ ↑ ↓", "Select more"], ["⌘ A", "Select all"], ["c", "Copy the link, or the selected ones"], ["g", "Add to a group"], ["d", "Depends on…"], ["⌫", "Remove from the group"], ["⌥ ↑ ↓", "Move within the group"]].map(([k, l]) => `<dt><kbd>${k}</kbd></dt><dd>${l}</dd>`).join("")}</dl></div>`; d.showModal(); },
 };
