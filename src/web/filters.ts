@@ -119,6 +119,17 @@ export const QUICK: { key: string; label: string; tone: View["tone"]; icon: stri
   { key: "drafts", label: "Drafts", tone: "neutral", icon: "draft", open: true, help: "Still drafts.", test: (p) => p.draft },
 ];
 
+// How a list of pull requests can be ordered, here and on a group's page.
+export const SORTS: Record<string, { name: string; compare: (a: PR, b: PR) => number }> = {
+  attention: { name: "Needs attention", compare: (a, b) => nextStep(a).rank - nextStep(b).rank || b.updatedAt.localeCompare(a.updatedAt) },
+  updated: { name: "Recently updated", compare: (a, b) => b.updatedAt.localeCompare(a.updatedAt) },
+  created: { name: "Newest", compare: (a, b) => b.createdAt.localeCompare(a.createdAt) },
+  number: { name: "Number", compare: (a, b) => a.repo.localeCompare(b.repo) || b.number - a.number },
+  size: { name: "Largest", compare: (a, b) => b.additions + b.deletions - (a.additions + a.deletions) },
+};
+export const sortOptions = (now: string) =>
+  Object.entries(SORTS).map(([k, s]) => `<option value="${k}"${k === now ? " selected" : ""}>${s.name}</option>`).join("");
+
 // The filters in force, as removable chips. `clear` is the change that removes one.
 export function activeChips(f: Filters): { label: string; icon: string; clear: Partial<Filters> }[] {
   const out: { label: string; icon: string; clear: Partial<Filters> }[] = [];
