@@ -1,30 +1,29 @@
 // /groups and /groups/:id: pull requests grouped by the change they're for, often
 // across repositories, with how far each change has got.
-import { groupById, list, loadRefs, prByRef, showing, store, want } from "../data";
-import { SORTS, sortOptions } from "../filters";
-import { addPrsDialog, deleteGroupFlow, editGroupDialog, newGroupDialog, removeFromGroup, setArchived } from "../groupui";
+import { groupById, list, loadRefs, patchGroup, prByRef, showing, store, want } from "../data";
+import { SORTS } from "../filters";
+import { addPrsDialog, deleteGroupFlow, editGroupDialog, movePr, newGroupDialog, removeFromGroup, setArchived } from "../groupui";
 import { ago, badge, copy, el, esc, help, icon, n, on, plural, tip, toast, setHtml } from "../lib";
-import { groupStats, nextStep, refOf, refUrl, STEPS, suggestGroups, type Group, type PR } from "../model";
+import { GROUP_SORTS, groupSort, groupStats, mergeOrder, nextStep, refOf, refUrl, sameRef, STEPS, suggestGroups, type Group, type PR } from "../model";
 import { current } from "../router";
-import { checklist, prRow, stackIndex } from "../rows";
+import { checklist, prRow } from "../rows";
 
 const groupUrl = (g: Group) => `/groups/${encodeURIComponent(g.id)}`;
 const stats = (g: Group) => groupStats(g, prByRef, store.refsLoading > 0);
 let showArchived = false;
-// How PRs on a group's page are ordered: one choice for every group, kept in the browser.
-const SORT_KEY = "group:sort";
-const sortKey = () => {
-  const k = localStorage.getItem(SORT_KEY) ?? "";
-  return Object.hasOwn(SORTS, k) ? k : "attention";
-};
 // A group's open PRs, then its merged and closed ones, in the order the page shows them.
-function ordered(prs: PR[]) {
-  const sorted = [...prs].sort(SORTS[sortKey()].compare);
+function ordered(g: Group, prs: PR[]) {
+  const sort = groupSort(g, prs);
+  const sorted = sort === "custom" ? prs : sort === "merge" ? mergeOrder(prs) : [...prs].sort(SORTS[sort].compare);
   const done = sorted.filter((p) => p.state !== "open");
-  // "Needs attention" says nothing about finished PRs: the latest to finish goes first.
-  if (sortKey() === "attention") done.sort((a, b) => (b.mergedAt ?? b.closedAt ?? "").localeCompare(a.mergedAt ?? a.closedAt ?? ""));
-  return { open: sorted.filter((p) => p.state === "open"), done };
+  // These say nothing about finished PRs: the latest to finish goes first.
+  if (sort === "attention" || sort === "merge") done.sort((a, b) => (b.mergedAt ?? b.closedAt ?? "").localeCompare(a.mergedAt ?? a.closedAt ?? ""));
+  return { sort, open: sorted.filter((p) => p.state === "open"), done };
 }
+const sortTip = (sort: string) =>
+  sort === "merge" ? "Dependencies first; PRs that don't depend on each other keep the custom order"
+    : sort === "custom" ? "Your own order: drag a row by its handle, or use the ⋯ menu"
+    : "Sort within each section";
 const dismissed = new Set<string>(JSON.parse(localStorage.getItem("dismissed-suggestions") ?? "[]"));
 
 function progress(s: ReturnType<typeof stats>, total: number) {
@@ -115,8 +114,7 @@ export const groupPage = {
     showing(g.prs);
     loadRefs(g.prs);
     const s = stats(g);
-    const { open, done } = ordered(s.prs);
-    const stacks = stackIndex(s.prs);
+    const { sort, open, done } = ordered(g, s.prs);
     const left = Map.groupBy(open, (p) => nextStep(p).key);
     const loading = store.refsLoading > 0;
 
@@ -162,20 +160,21 @@ export const groupPage = {
           <button class="btn primary" data-action="add-prs" data-id="${esc(g.id)}">${icon("plus")}Add pull requests</button></div>` : ""}
       ${!s.prs.length && s.missing.length && loading ? `<div class="empty"><span class="spin"></span>Loading the group's pull requests…</div>` : ""}
 
-      ${s.prs.length > 1 ? `<div class="group-tools"><label class="select"${tip("Sort within each section")}>${icon("sort")}
-        <select id="group-sort" aria-label="Sort">${sortOptions(sortKey())}</select></label></div>` : ""}
-      ${section("Open", "open", open, g, stacks)}
-      ${section("Merged and closed", "merged", done, g, stacks)}
+      ${s.prs.length > 1 ? `<div class="group-tools"><label class="select"${tip(sortTip(sort))}>${icon("sort")}
+        <select id="group-sort" aria-label="Order">${GROUP_SORTS.map((k) => `<option value="${k}"${k === sort ? " selected" : ""}>${k === "merge" ? "Merge order" : k === "custom" ? "Custom order" : SORTS[k].name}</option>`).join("")}</select></label></div>` : ""}
+      ${section("Open", "open", open, g, sort)}
+      ${section("Merged and closed", "merged", done, g, sort)}
       <p class="muted small foot">Created ${ago(g.createdAt)} · changed ${ago(g.updatedAt)}</p>`);
   },
 };
 
-function section(title: string, iconName: string, prs: PR[], g: Group, stacks: Map<string, PR>) {
+function section(title: string, iconName: string, prs: PR[], g: Group, sort: string) {
   if (!prs.length) return "";
+  const numbered = iconName === "open" && (sort === "merge" || sort === "custom");
   return `<section class="group">
     <header class="group-head"><span class="group-name">${icon(iconName, "dim")}<span>${esc(title)}</span></span><span class="count">${n(prs.length)}</span></header>
     <div class="cols"><span>Pull request</span><span>Review</span><span>CI</span><span>Conversation</span><span>Next step</span><span></span></div>
-    ${prs.map((p) => prRow(p, { everyone: true, showRepo: true, group: g, stacks })).join("")}
+    ${prs.map((p, i) => prRow(p, { everyone: true, showRepo: true, group: g, position: numbered ? i + 1 : undefined, movable: sort === "custom" && prs.length > 1 })).join("")}
   </section>`;
 }
 
@@ -206,7 +205,8 @@ on("drop-ref", (t) => {
 on("copy-checklist", (t) => {
   const g = byId(t);
   if (!g) return;
-  const prs = g.prs.map(prByRef).filter(Boolean) as PR[];
+  const { open, done } = ordered(g, stats(g).prs);
+  const prs = [...open, ...done];
   copy(`**${g.name}**\n\n${checklist(prs)}`, "checklist");
 });
 // Every PR in the group, in the order shown; ones that couldn't be loaded go last.
@@ -215,15 +215,88 @@ on("copy-urls", (t) => {
   if (!g) return;
   if (!g.prs.length) return toast("This group has no pull requests yet");
   const { prs, missing } = stats(g);
-  const { open, done } = ordered(prs);
+  const { open, done } = ordered(g, prs);
   copy([...[...open, ...done].map((p) => p.url), ...missing.map(refUrl)].map((u) => `- ${u}`).join("\n"), plural(g.prs.length, "PR URL"));
 });
-document.addEventListener("change", (ev) => {
+document.addEventListener("change", async (ev) => {
   const t = ev.target as HTMLSelectElement;
   if (t.id !== "group-sort") return;
-  localStorage.setItem(SORT_KEY, t.value);
+  await patchGroup(current().id, { sort: t.value }).catch((e) => toast(e.message));
   groupPage.update(current().id);
   el("group-sort")?.focus();
+});
+
+// Moving PRs in the custom order: drag by the handle (mouse, pen or touch), or the arrow
+// keys on it. The rows may be drawn again meanwhile, so a drag goes by reference.
+let drag: { ref: string; group: string; x: number; y: number } | null = null;
+let scrolling = 0;
+const gripOf = (ref: string) => document.querySelector<HTMLElement>(`#group .grip[data-ref="${CSS.escape(ref)}"]`);
+function dropAt() {
+  if (!drag) return;
+  const row = document.elementFromPoint(drag.x, drag.y)?.closest<HTMLElement>("#group .pr");
+  const ref = row?.querySelector<HTMLElement>(".grip")?.dataset.ref;
+  // Open PRs stay among the open ones, finished ones among the finished.
+  if (!row || !ref || row.closest(".group") !== gripOf(drag.ref)?.closest(".group")) return;
+  const r = row.getBoundingClientRect();
+  return { row, ref, after: drag.y > r.top + r.height / 2 };
+}
+function markDrop() {
+  for (const x of document.querySelectorAll(".drop-before, .drop-after, .dragging")) x.classList.remove("drop-before", "drop-after", "dragging");
+  if (!drag) return;
+  gripOf(drag.ref)?.closest(".pr")?.classList.add("dragging");
+  const at = dropAt();
+  if (at && !sameRef(at.ref, drag.ref)) at.row.classList.add(at.after ? "drop-after" : "drop-before");
+}
+// Near the top or bottom of the window, the page scrolls while the pointer stays there.
+function scrollNearEdge() {
+  if (!drag) return;
+  const edge = 70;
+  const by = drag.y < edge ? drag.y - edge : drag.y > innerHeight - edge ? drag.y - innerHeight + edge : 0;
+  if (by) {
+    scrollBy(0, by / 6);
+    markDrop();
+  }
+  scrolling = requestAnimationFrame(scrollNearEdge);
+}
+function endDrag() {
+  drag = null;
+  cancelAnimationFrame(scrolling);
+  document.body.classList.remove("is-dragging");
+  markDrop();
+}
+document.addEventListener("pointerdown", (ev) => {
+  const grip = (ev.target as HTMLElement).closest?.<HTMLElement>(".grip");
+  if (!grip || ev.button !== 0) return;
+  drag = { ref: grip.dataset.ref!, group: current().id, x: ev.clientX, y: ev.clientY };
+  document.body.classList.add("is-dragging");
+  markDrop();
+  scrolling = requestAnimationFrame(scrollNearEdge);
+});
+document.addEventListener("pointermove", (ev) => {
+  if (!drag) return;
+  drag.x = ev.clientX;
+  drag.y = ev.clientY;
+  markDrop();
+});
+document.addEventListener("pointerup", () => {
+  if (!drag) return;
+  const at = dropAt();
+  const { ref, group } = drag;
+  endDrag();
+  const g = groupById(group);
+  if (at && g && !sameRef(at.ref, ref)) movePr(g, ref, at.after ? { after: at.ref } : { before: at.ref });
+});
+document.addEventListener("pointercancel", endDrag);
+document.addEventListener("keydown", async (ev) => {
+  if (ev.key === "Escape" && drag) return endDrag();
+  const grip = (ev.target as HTMLElement).closest?.<HTMLElement>(".grip");
+  const g = grip && groupById(current().id);
+  if (!g || (ev.key !== "ArrowUp" && ev.key !== "ArrowDown")) return;
+  ev.preventDefault();
+  const ref = grip.dataset.ref!;
+  await movePr(g, ref, ev.key === "ArrowUp" ? "up" : "down");
+  // The rows were drawn again: stay on the one that moved.
+  setTimeout(() => gripOf(ref)?.focus());
 });
 on("show-archived", () => {
   showArchived = !showArchived;

@@ -115,11 +115,12 @@ export const QUICK: { key: string; label: string; tone: View["tone"]; icon: stri
   { key: "running", label: "CI running", tone: "warning", icon: "clock", open: true, help: "Checks still running or queued.", test: (p) => ciView(p).label === "Running" },
   { key: "threads", label: "Unresolved threads", tone: "serious", icon: "thread", open: false, help: "Review threads nobody has resolved yet.", test: (p) => p.threads.unresolved > 0 },
   { key: "conflicts", label: "Conflicts", tone: "critical", icon: "conflict", open: true, help: "The branch conflicts with its base.", test: (p) => nextStep(p).key === "conflicts" },
-  { key: "ready", label: "Ready to merge", tone: "good", icon: "check", open: true, help: "Approved, checks pass, and GitHub says it can merge.", test: (p) => nextStep(p).key === "ready" },
+  { key: "ready", label: "Ready to merge", tone: "good", icon: "check", open: true, help: "Approved, checks pass, GitHub says it can merge, and nothing it depends on is still open.", test: (p) => nextStep(p).key === "ready" },
   { key: "drafts", label: "Drafts", tone: "neutral", icon: "draft", open: true, help: "Still drafts.", test: (p) => p.draft },
 ];
 
 // How a list of pull requests can be ordered, here and on a group's page.
+// Keys as in model.ts's LIST_SORTS, which the server checks against.
 export const SORTS: Record<string, { name: string; compare: (a: PR, b: PR) => number }> = {
   attention: { name: "Needs attention", compare: (a, b) => nextStep(a).rank - nextStep(b).rank || b.updatedAt.localeCompare(a.updatedAt) },
   updated: { name: "Recently updated", compare: (a, b) => b.updatedAt.localeCompare(a.updatedAt) },

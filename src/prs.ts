@@ -260,6 +260,8 @@ const pending = new Map<string, Promise<unknown>>();
 const why = new Map<string, string>();
 const keyOf = (ref: string) => ref.toLowerCase();
 export const refOfPr = (p: PullRequest) => `${p.repo}#${p.number}`;
+// Every PR whose details have been read, for working out what depends on what.
+export const knownPrs = () => [...details.values()].map((d) => d.pr);
 const DETAIL_BATCH = 8;
 
 // Still settling: CI running, or GitHub not done working out whether it can merge. Those

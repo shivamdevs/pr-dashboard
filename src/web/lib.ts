@@ -83,6 +83,10 @@ const ICON: Record<string, string> = {
   flag: '<path d="M3.5 14V2.5M3.5 3h8l-1.8 3 1.8 3h-8"/>',
   inbox: '<path d="M2 9.5 3.8 3.5h8.4L14 9.5V13H2z"/><path d="M2 9.5h3.5l.8 1.5h3.4l.8-1.5H14"/>',
   hourglass: '<path d="M4 2h8M4 14h8M5 2c0 3.5 6 4.5 6 12M11 2c0 3.5-6 4.5-6 12"/>',
+  grip: '<circle cx="6" cy="4" r=".9" fill="currentColor"/><circle cx="10" cy="4" r=".9" fill="currentColor"/><circle cx="6" cy="8" r=".9" fill="currentColor"/><circle cx="10" cy="8" r=".9" fill="currentColor"/><circle cx="6" cy="12" r=".9" fill="currentColor"/><circle cx="10" cy="12" r=".9" fill="currentColor"/>',
+  up: '<path d="m4 10 4-4 4 4"/>',
+  top: '<path d="M3.5 3h9M8 13V6M5 8.8 8 6l3 2.8"/>',
+  needs: '<path d="M3 2.5v5a3 3 0 0 0 3 3h7M10.2 7.7l2.8 2.8-2.8 2.8"/>',
   tag: '<path d="M2.5 2.5h5.3l6 6-5.3 5.3-6-6z"/><circle cx="5.3" cy="5.3" r=".9"/>',
 };
 export const icon = (name: string, cls = "") =>

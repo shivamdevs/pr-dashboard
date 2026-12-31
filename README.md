@@ -4,7 +4,7 @@ A local dashboard of your GitHub pull requests across every account you use (eac
 or the tokens you give it). For each pull request
 it shows the review decision and reviewers, CI (failed, running, cancelled, passed, with links to each check),
 comments, unresolved review threads, the next step it needs (fix CI, resolve threads, wait for review, merge it…),
-and the PR it is stacked on. An overview sums up what needs you, and groups follow one change across
+and what it depends on: the PR it is stacked on, and any you add. An overview sums up what needs you, and groups follow one change across
 repositories until it ships.
 
 ## Run it
@@ -134,10 +134,18 @@ Each view has its own address, so a reload or a shared link opens the same thing
   Add PRs with **Add to group** in a row's **⋯** menu, by ticking several rows (the box before each title) and
   using the bar that appears, or by pasting links on the group's page; merged and closed PRs can be added too.
   A group shows how many have merged, what each open PR needs next, and copies as a bullet list of PR URLs
-  or as a Markdown checklist with titles. Its PRs can be sorted the same ways as the list.
+  or as a Markdown checklist with titles. Its PRs can be sorted the same ways as the list,
+  by **Merge order** (what a PR depends on comes first; the default when any depend on each other), or by
+  **Custom order**: drag rows by their handle, use the arrow keys on it, or **Move** in the **⋯** menu.
   **Suggested** groups come from open PRs in different repositories that share a branch name or a ticket key
   like `ABC-123`. Groups can be archived, or deleted after a confirmation (with Undo). They're kept in the
   same `state.json` as the tracked repositories.
+- **Dependencies**: a PR can depend on others that have to merge first. A stack is found by itself (a PR based on
+  another PR's branch; shared branches like `main`, `dev` or `release/…` don't count). Add others, in any
+  repository, with **Depends on…** in a row's **⋯** menu. The row shows what it needs (`on #12`, `needs web#40`),
+  whether that has merged, and what needs it. A PR that's ready but still waits for another says **Merge #12
+  first** instead of **Merge it**, and doesn't count as needing you. Circles are refused, and a dependency closed
+  without merging no longer holds a PR up.
 - Titles, numbers, branches, authors, reviewers, labels and stacked parents link to GitHub. The **⋯** on a row
   opens the PR, its files, checks or commits, and copies its link, a Markdown link, `owner/repo#number`, the
   branch name or a `gh pr checkout` command. Where the browser can't write the clipboard (an app's built-in
@@ -163,7 +171,8 @@ pull requests and keep your groups up to date: "group the notification PRs acros
 | `get_group` | one group in full: each PR's state, review, CI and next step |
 | `create_group` | a new group, optionally with PRs |
 | `add_to_group`, `remove_from_group` | change a group's PRs (`owner/repo#123` or PR URLs, any state) |
-| `update_group` | rename, describe, archive or bring back |
+| `update_group` | rename, describe, reorder, choose the sort, archive or bring back |
+| `set_dependencies` | which PRs must merge before one (stacks are found by themselves) |
 | `delete_group` | delete for good (returns what it deleted; archiving is usually better) |
 | `list_pull_requests` | PRs in the tracked repos: state, mine or all, repository, search, `ungrouped`, drafts, bots |
 | `suggest_groups` | open PRs across repositories that share a branch name or ticket key |
@@ -215,7 +224,7 @@ it. Anything that can reach it can change your groups, but nothing it offers cha
   browser, so it paints before GitHub answers. It answers only requests addressed
   to localhost (or a name in `PRDASH_HOSTS` or the `hosts` file next to `state.json`), and takes changes only from its own page (same origin, JSON body), so other sites open in the
   browser can't read or change anything through it.
-- The tracked repositories and the groups are kept in `~/.config/pr-dashboard/state.json` (`$PRDASH_HOME`
+- The tracked repositories, the groups and the dependencies you add are kept in `~/.config/pr-dashboard/state.json` (`$PRDASH_HOME`
   moves it).
 - `src/web/` is the page: plain TypeScript and CSS, bundled by Bun, with no dependencies. `app.ts` is the shell
   and router; `pages/` holds one module per view; `data.ts` loads and caches; `filters.ts` reads and writes the
