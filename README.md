@@ -65,7 +65,8 @@ gh and jq); `ln -s "$PWD/scripts/prm.sh" ~/.config/alm/scripts/prm.sh` adds it t
 
 ```bash
 prm up        # start the newest release → http://localhost:4280 (and https://pr.git through alm proxy)
-prm update    # move to the newest release and restart
+prm up main   # switch to a branch, tag, pull request (pr:12) or folder (.); your data stays
+prm update    # move to the newest release, from whatever is running
 prm open      # start it if needed and open it
 prm down      # stop it
 prm status    # running? which version, and what it tracks
@@ -73,8 +74,8 @@ prm logs -f
 ```
 
 That's `alm serve start github.com/shivamdevs/pr-dashboard@release:latest --name prm --port 4280` underneath.
-`PRM_SOURCE=. prm up` runs a local checkout instead (`prm restart` after changes); a plain `prm up` goes back to
-the newest release.
+`prm restart` and `prm open` keep whatever is running (restart after changes to a folder); a plain `prm up` or
+`prm update` goes back to the newest release.
 
 ### Accounts
 
